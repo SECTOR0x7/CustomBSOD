@@ -49,7 +49,8 @@ typedef enum _WINDOWS_VERSION {
     WIN_8,
     WIN_10,
     WIN_11_24H2,
-    WIN_11_24H2_NEW,
+    WIN_11_24H2_6899,
+    WIN_11_24H2_9974,
     WIN_11_25H2,
     WIN_11_26H1,
     WIN_11_27H2,
@@ -192,7 +193,8 @@ WINDOWS_VERSION DetectWindowsVersion() {
         if (build == 29639) return WIN_11_27H2;
         if (build >= 28000) return WIN_11_26H1;
         if (build >= 26200) return WIN_11_25H2;
-        if (build == 26100 && WindowsUBR >= 4770) return WIN_11_24H2_NEW;
+        if (build == 26100 && WindowsUBR >= 9711) return WIN_11_24H2_9974;
+        if (build == 26100 && WindowsUBR >= 4770) return WIN_11_24H2_6899;
         if (build == 26100) return WIN_11_24H2;
         if (build >= 10240) return WIN_10;
     }
@@ -445,8 +447,8 @@ PVOID FindFeatureEnabledBsodRejuvenation() {
     PVOID CmpInstructionAddress = FindKiDisplayBlueScreen();
     if (CmpInstructionAddress == NULL) return NULL;
     ULONG CmpOffset = 0;
-    if (winver < WIN_11_24H2_NEW) return NULL;
-    if (winver == WIN_11_25H2 || winver == WIN_11_24H2_NEW) CmpOffset = 0x22D;
+    if (winver < WIN_11_24H2_6899) return NULL;
+    if (winver == WIN_11_25H2 || winver == WIN_11_24H2_6899 || winver == WIN_11_24H2_9974) CmpOffset = 0x22D;
     else if (winver == WIN_11_26H1) CmpOffset = 0x229;
     else if (winver > WIN_11_26H1) CmpOffset = 0x22E;
     CmpInstructionAddress = (PVOID)((ULONG_PTR)CmpInstructionAddress + CmpOffset);
@@ -528,7 +530,7 @@ PVOID FindBcpCursor() {
     if (winver == WIN_8) AddOffset = 0xEB;
     else if (winver == WIN_10) AddOffset = 0x139;
     else if (winver == WIN_11_24H2) AddOffset = 0x12B;
-    else if (winver == WIN_11_25H2 || winver == WIN_11_24H2_NEW) AddOffset = 0x12A;
+    else if (winver == WIN_11_25H2 || winver == WIN_11_24H2_6899 || winver == WIN_11_24H2_9974) AddOffset = 0x12A;
     else if (winver == WIN_11_26H1) AddOffset = 0x130;
     else if (winver > WIN_11_26H1) AddOffset = 0x120;
     AddInstructionAddress = (PVOID)((ULONG_PTR)AddInstructionAddress + AddOffset);
@@ -568,7 +570,7 @@ PVOID FindBgInternal_0xF8()
     ULONG Offset;
     if (winver == WIN_10) Offset = 0x2A7;
     else if (winver == WIN_11_24H2 || winver == WIN_11_26H1) Offset = 0x279;
-    else if (winver == WIN_11_25H2 || winver == WIN_11_24H2_NEW) Offset = 0x273;
+    else if (winver == WIN_11_25H2 || winver == WIN_11_24H2_6899 || winver == WIN_11_24H2_9974) Offset = 0x273;
     else Offset = 0x26D;
     InstructionAddress = (PVOID)((ULONG_PTR)InstructionAddress + Offset);
     PUCHAR code = (PUCHAR)InstructionAddress;
@@ -628,6 +630,7 @@ PVOID FindKeActiveProcessors()
     ULONG InstructionOffset = 0;
     if (winver == WIN_8) InstructionOffset = 0x8E6;
     else if (winver == WIN_10) InstructionOffset = 0x9D4;
+    else if (winver == WIN_11_24H2_9974) InstructionOffset = 0xD21;
     else if (winver >= WIN_11_24H2 && winver <= WIN_11_25H2) InstructionOffset = 0xD1F;
     else if (winver == WIN_11_26H1) InstructionOffset = 0xCA8;
     else if (winver == WIN_11_27H2) InstructionOffset = 0xC7D;
@@ -1810,7 +1813,7 @@ NTSTATUS InstallBgpFwDisplayBugCheckScreenHook(PVOID BgpFwDisplayBugCheckScreenA
     __except (EXCEPTION_EXECUTE_HANDLER) { LogPrintf(77, 0, "Invalid Parameter (in InstallBgpFwDisplayBugCheckScreenHook)"); return STATUS_INVALID_PARAMETER; }
     if ((ULONG64)Snapshot.H * (ULONG64)Snapshot.W != (ULONG64)OriginalSrc.W * (ULONG64)OriginalSrc.H || Snapshot.BitsPerPixel != 0x20 || Snapshot.Stride != OriginalSrc.Stride || Snapshot.Flags != 0) return STATUS_INVALID_PARAMETER;
     if (PixelDataBytes && (!Snapshot.PixelData || (ULONG_PTR)Snapshot.PixelData > (ULONG_PTR)-1 - PixelDataBytes)) return STATUS_INVALID_PARAMETER;
-    PatchAddress = (PUCHAR)BgpFwDisplayBugCheckScreenAddr + (winver == WIN_10 ? 0x2A7 : (winver == WIN_11_24H2 || winver == WIN_11_26H1 ? 0x279 : ((winver == WIN_11_25H2 || winver == WIN_11_24H2_NEW) ? 0x273 : 0x26D)));
+    PatchAddress = (PUCHAR)BgpFwDisplayBugCheckScreenAddr + (winver == WIN_10 ? 0x2A7 : (winver == WIN_11_24H2 || winver == WIN_11_26H1 ? 0x279 : ((winver == WIN_11_25H2 || winver == WIN_11_24H2_6899) ? 0x273 : 0x26D)));
     ReadMemory(PatchAddress, Probe, sizeof(Probe));
     if (Probe[0] != 0xE8) {
         if (Probe[0] != 0x48 || Probe[1] != 0x8B || Probe[2] != 0x0D || Probe[7] != 0x48 || Probe[8] != 0x8D || Probe[9] != 0x54 || Probe[10] != 0x24 || Probe[11] != 0x38 || Probe[12] != 0xE8) { LogPrintf(77, 0, "Invalid Parameter or Not Supported (in InstallBgpFwDisplayBugCheckScreenHook)"); return STATUS_NOT_SUPPORTED; }
@@ -2570,10 +2573,10 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     }
                 }
                 else {
-                    if (winver > WIN_7 && winver < WIN_11_24H2_NEW) InstallKeGetBugMessageTextHook(FindKeGetBugMessageText(), pUni, wcslen(pUni) + 1);
+                    if (winver > WIN_7 && winver < WIN_11_24H2_6899) InstallKeGetBugMessageTextHook(FindKeGetBugMessageText(), pUni, wcslen(pUni) + 1);
                     else {
                         ULONG Offset = 0;
-                        if (winver == WIN_11_24H2_NEW || winver == WIN_11_25H2) Offset = 0x22E;
+                        if (winver == WIN_11_24H2_6899 || winver == WIN_11_25H2) Offset = 0x22E;
                         else if (winver == WIN_11_26H1) Offset = 0x222;
                         else if (winver == WIN_11_27H2) Offset = 0x211;
                         if (!NT_SUCCESS(InstallBcpDisplayErrorInformationModernizedHook((PVOID)((ULONG64)g_BcpDisplayErrorInformationModernized + Offset), pUni, wcslen(pUni) + 1))) InstallKeGetBugMessageTextHook(FindKeGetBugMessageText(), pUni, wcslen(pUni) + 1);
