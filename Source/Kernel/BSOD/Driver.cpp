@@ -112,6 +112,7 @@ static CHAR* g_LogBuf = NULL;
 static SIZE_T g_LogBufSize = 16777216;
 static ULONG g_LogLen;
 static VOID LogPrintf(ULONG Component, ULONG Level, const CHAR* Format, ...) {
+    if (!g_LogBufSize) return;
     CHAR text[1024];
     CHAR* pText = text;
     ULONG textCch = RTL_NUMBER_OF(text);
@@ -759,6 +760,7 @@ PVOID FindKiBugCheckDriver() {
     return (PVOID)targetAddress;
 }
 ULONG_PTR Freeze(ULONG_PTR) {
+    if (Paused) return 0;
     UCHAR freeze[] = { 0xFA, 0xEB, 0xFE, 0xEB, 0xFB };
     PVOID execMem = ExAllocatePool(NonPagedPoolExecute, 5);
     RtlCopyMemory(execMem, freeze, 5);
@@ -766,6 +768,7 @@ ULONG_PTR Freeze(ULONG_PTR) {
     return 0;
 }
 ULONG_PTR Disable(ULONG_PTR) {
+    if (Paused) return 0;
     _disable();
     __writecr8(HIGH_LEVEL);
     UCHAR hlt[] = { 0xFA, 0xF4, 0xEB, 0xFA, 0xC3 };
@@ -1986,21 +1989,24 @@ VOID DisplayString(PWSTR String, ULONG TextSize, ULONG TbackColor, ULONG TforeCo
         *g_tbcolor = TbackColor;
         *g_tfcolor = TforeColor;
     }
-    PauseCPU();
+    g_LogBufSize = 0;
     WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
     ULONG BcpCursor[] = { X, Y, winver >= WIN_11_25H2 ? (winver == WIN_11_26H1 ? Y : 0) : X };
     WriteMemory(FindBcpCursor(), BcpCursor, sizeof(BcpCursor));
     UNICODE_STRING Text;
     RtlInitUnicodeString(&Text, String);
+    PauseCPU();
     NTUNICODE_STRING NTText = { Text.Length, Text.MaximumLength, 0, Text.Buffer };
     ((VOID(*)())FindBgpFwAcquireLock())();
     if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(backgroundColor);
     _BcpDisplayCriticalString BcpDisplayCriticalString = (_BcpDisplayCriticalString)g_BcpDisplayCriticalString;
     BcpDisplayCriticalString(&NTText, TextSize, 0, 2);
+    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
 }
 VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULONG H, BOOLEAN ClearScreen) {
-    PauseCPU();
+    g_LogBufSize = 0;
     WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
+    PauseCPU();
     if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(bgColor);
     _BgpGxDrawRectangle BgpGxDrawRectangle = (_BgpGxDrawRectangle)g_BgpGxDrawRectangle;
     GP_RECT_DESC pSrcInfo;
@@ -2015,6 +2021,7 @@ VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULON
     pDstInfo.DstX = X;
     pDstInfo.DstY = Y;
     BgpGxDrawRectangle(&pSrcInfo, &pDstInfo);
+    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
 }
 VOID RainbowBSOD(KBUGCHECK_CALLBACK_REASON Reason, struct _KBUGCHECK_REASON_CALLBACK_RECORD* Record, PVOID ReasonSpecificData, ULONG ReasonSpecificDataLength) {
     ULONG dword_180004144 = 0;
@@ -2438,7 +2445,7 @@ ULONG_PTR Display(ULONG_PTR) {
     else WriteVGAVideoMemory(VGAString, VGABackColor, VGAForeColor, VGABlink);
     return 0;
 }
-VOID RCFreeCommands()
+VOID FreeCommands()
 {
     if (!g_RCListInit) return;
     while (!IsListEmpty(&g_RCCmdList)) {
@@ -2454,7 +2461,7 @@ VOID Callback(KBUGCHECK_CALLBACK_REASON Reason, struct _KBUGCHECK_REASON_CALLBAC
             RC_CMD_NODE* n = CONTAINING_RECORD(e, RC_CMD_NODE, ListEntry);
             _Write(g_RCDevice, n->Buffer, n->Length);
         }
-        ((VOID(*)())FindKiDisplayBlueScreen())();
+        if (g_LogBufSize) ((VOID(*)())FindKiDisplayBlueScreen())();
     }
 }
 static ULONG DecodeEscapedAnsi(CHAR* text, ULONG length) {
@@ -2624,7 +2631,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             sscanf_s(p, "%lu %lu", &backColor, &foreColor);
             InstallBgpTxtDisplayCharacterHook(g_BgpTxtDisplayCharacter, backColor, foreColor);
         }
-        else if (p[0] == 'C' && p[1] == 'T' && p[2] == ' ') {
+        else if (p[0] == 'C' && p[1] == 'T' && p[2] == ' ') { //ChangeText
             CHAR* cur = p + 3;
             CHAR* end = (CHAR*)buffer + bufLen;
             while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
@@ -2962,8 +2969,8 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     }
                     ExFreePoolWithTag(node, 'OpNd');
                 }
-                KeIpiGenericCall(Disable, 0);
-                KeIpiGenericCall(Freeze, 0);
+                if (!Paused) KeIpiGenericCall(Disable, 0);
+                if (!Paused) KeIpiGenericCall(Freeze, 0);
             }
             else {
                 while (TRUE) {
@@ -3193,7 +3200,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                 InitializeListHead(&g_RCCmdList);
                 g_RCListInit = TRUE;
             }
-            else RCFreeCommands();
+            else FreeCommands();
             while (cur < end && *cur != '\0') {
                 while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
                 if (cur >= end || *cur == '\0') break;
@@ -3231,7 +3238,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
             else if (NT_SUCCESS(st)) st = STATUS_INVALID_PARAMETER;
             if (!NT_SUCCESS(st)) {
-                RCFreeCommands();
+                FreeCommands();
                 return st;
             }
         }
