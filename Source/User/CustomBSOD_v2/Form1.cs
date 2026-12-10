@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Collections.Generic;
 using System.Drawing;
@@ -228,10 +228,10 @@ namespace BsodController
         private static string _loadedDriverRegistryPath;
         internal static bool KeepDriverLoadedForHookPolicy { get; set; }
 
-        public static void LoadDriver()
+        public static uint LoadDriver()
         {
             byte[] sysFileContent = new byte[] {
-				#error Replace this line of text with the binary data from BSOD.sys
+                #error Replace this line of text with the binary data from BSOD.sys
             };
             try { File.Delete("BSOD.sys"); } catch { }
             try { File.WriteAllBytes("BSOD.sys", sysFileContent); } catch { }
@@ -247,6 +247,7 @@ namespace BsodController
                 Process.Start("cmd.exe", LanguageManager.T($"/c @echo 是否执行bcdedit /set testsigning on？&@echo 按下任意键执行此命令并重启系统...&@pause>nul 2>&1&%windir%\\{(Environment.Is64BitProcess ? "System32" : "Sysnative")}\\bcdedit.exe /set testsigning on&&shutdown -r -t 0 -f||echo 设置失败！请尝试手动设置&pause>nul 2>&1"));
                 Environment.Exit(1);
             }
+            return status;
         }
 
         private static uint ControlDriver(string registryPath, bool load)
@@ -282,8 +283,9 @@ namespace BsodController
             Console.WriteLine("Successfully");
             new DeviceClient().StartDebugLogPump();
             Console.WriteLine("Initializing Driver...");
-            LoadDriver();
-            Console.WriteLine("Successfully");
+            uint status = LoadDriver();
+            if (status == 0) Console.WriteLine("Successfully");
+            else Console.WriteLine("Failed");
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
@@ -420,7 +422,7 @@ namespace BsodController
             { "替换文本配置已设置\n", "Text replacements applied\n" },
             { "替换文本预览", "Text Replacement Preview" },
             { "显示字符串", "Display Text" },
-            { "显示字符串/图片", "Display Text / Images" },
+            { "显示字符串/图片", "DisplayString / DisplayImage" },
             { "显示字符串/图片预览", "Text / Image Preview" },
             { "每一条都可以保留为文字，或转换成自定义图片画布", "Each entry can be text or a custom image canvas." },
             { "默认 5 条，最多 100 条，可将任意一条转换为图片", "5 entries by default, up to 100; convert any entry to an image." },
@@ -569,6 +571,7 @@ namespace BsodController
             { "，添加步骤时将自动使用当前画板内容。", "; the saved canvas will be used when adding a step." },
             { "请先删除彩虹蓝屏，再添加步骤。", "Remove the rainbow BSOD step before adding another." },
             { "彩虹蓝屏固定为最后一步。", "The rainbow BSOD step must be last." },
+            { "请先删除显示字符串/图片步骤，再添加新步骤。", "Remove the Display String/Image step before adding another." },
             { "请先在「特效与触发」切换到支持二维码的蓝屏样式。", "Select a QR-compatible BSOD style under Effects & Trigger first." },
             { "请填写要显示的文本。", "Enter the text to display." },
             { "文本转为驱动编码后包含双引号或空字符。", "Encoded text contains a double quote or a null character." },
@@ -758,6 +761,8 @@ namespace BsodController
             if (root == null) return;
             ApplySingle(root);
             foreach (Control child in root.Controls) Refresh(child);
+            BugCheckCallbackPage callbackPage = root as BugCheckCallbackPage;
+            if (callbackPage != null) callbackPage.RefreshActionLabels();
             ListBox list = root as ListBox;
             if (list != null && list.Items.Count > 0)
             {
@@ -1537,7 +1542,7 @@ namespace BsodController
             Controls.Add(_number);
         }
 
-        public uint Value { get { return decimal.ToUInt32(_number.Value); } }
+        public uint Value { get { return decimal.ToUInt32(_number.Value); } set { _number.Value = value; } }
     }
 
     internal sealed class MainForm : Form
@@ -1588,9 +1593,9 @@ namespace BsodController
             BackColor = Ui.Window;
             ForeColor = Ui.Text;
             Font = new Font("Segoe UI", 9F);
-            ShowIcon = false;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
+            ShowIcon = false;
             BuildShell();
             BuildPages();
             LanguageManager.Attach(this);
@@ -2434,9 +2439,9 @@ namespace BsodController
 
     internal sealed class BugCheckCallbackPage : PageView
     {
-        private enum StepKind { StopCode, FailedOperation, Background, TextColors, Qr, Rainbow, ChangeText }
+        private enum StepKind { StopCode, FailedOperation, Background, TextColors, Qr, Rainbow, ChangeText, DisplayString }
 
-        private static readonly string[] StepNames = { "终止代码", "失败的操作", "屏幕背景色", "文字配色", "二维码图像", "彩虹蓝屏", "替换文本" };
+        private static readonly string[] StepNames = { "终止代码", "失败的操作", "屏幕背景色", "文字配色", "二维码图像", "彩虹蓝屏", "替换文本", "显示字符串/图片" };
         private readonly bool _windows7;
         private readonly QrEditorPage _qrEditor;
         private readonly Action<string> _send;
@@ -2444,7 +2449,7 @@ namespace BsodController
         private readonly Func<bool> _failedOperationSet;
         private readonly RectDescriptionRequestHandler _readRectDescription;
         private readonly ListBox _steps;
-        private readonly ComboBox _action;
+        private readonly CallbackActionComboBox _action;
         private readonly Label _inputLabel;
         private readonly TextBox _text;
         private readonly ColorPickerBox _background;
@@ -2455,6 +2460,9 @@ namespace BsodController
         private readonly ChangeTextEditor _changeTextEditor;
         private readonly TableLayoutPanel _editorFields;
         private readonly Panel _editorHost;
+        private readonly Panel _displayStringHost;
+        private readonly DisplayStringsPage _displayStringEditor;
+        private readonly LargeCommandRequestHandler _sendLargeDisplayString;
         private readonly Label _rainbowStatus;
         private readonly ModernButton _add;
         private readonly ModernButton _replace;
@@ -2473,6 +2481,7 @@ namespace BsodController
             _preview = preview;
             _failedOperationSet = failedOperationSet;
             _readRectDescription = readRectDescription;
+            _sendLargeDisplayString = sendLarge;
             CardPanel card = new CardPanel
             {
                 Size = new Size(800, 600),
@@ -2518,7 +2527,7 @@ namespace BsodController
             Label editTitle = Ui.Label("步骤设置", 13F, FontStyle.Bold, Ui.Text);
             editTitle.Margin = new Padding(0, 0, 0, 12);
             layout.Controls.Add(editTitle, 1, 0);
-            _action = new ComboBox
+            _action = new CallbackActionComboBox
             {
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0, 0, 0, 12),
@@ -2538,6 +2547,7 @@ namespace BsodController
                 _action.Items.Add(StepKind.Background);
                 _action.Items.Add(StepKind.TextColors);
                 _action.Items.Add(StepKind.ChangeText);
+                _action.Items.Add(StepKind.DisplayString);
                 if (qrEditor != null) _action.Items.Add(StepKind.Qr);
                 _action.Items.Add(StepKind.Rainbow);
             }
@@ -2577,6 +2587,10 @@ namespace BsodController
             }
             _editorHost.Controls.Add(editor);
             _editorHost.Controls.Add(_changeTextEditor);
+            _displayStringHost = new Panel { Dock = DockStyle.Fill, AutoScroll = true, AutoScrollMinSize = new Size(980, 640), BackColor = Color.Transparent, Visible = false };
+            _displayStringEditor = new DisplayStringsPage(null, null, preview, true);
+            _displayStringHost.Controls.Add(_displayStringEditor);
+            _editorHost.Controls.Add(_displayStringHost);
             layout.Controls.Add(_editorHost, 1, 2);
             FlowLayoutPanel editButtons = CreateButtonRow(new Padding(0, 0, 0, 12));
             _add = AddButton(editButtons, "添加步骤", 104, () => SaveStep(false));
@@ -2590,12 +2604,20 @@ namespace BsodController
             _steps.SelectedIndexChanged += delegate { LoadSelectedStep(); };
             _action.SelectedIndexChanged += delegate
             {
+                if (_action.SelectedIndex < 0) return;
                 UpdateEditor();
                 UpdateButtons();
             };
             _action.SelectedIndex = 0;
             AddCard(card, true);
         }
+
+        private sealed class CallbackActionComboBox : ComboBox
+        {
+            public void RefreshLabels() { RefreshItems(); }
+        }
+
+        public void RefreshActionLabels() { _action.RefreshLabels(); }
 
         private static FlowLayoutPanel CreateButtonRow(Padding margin)
         {
@@ -2626,7 +2648,8 @@ namespace BsodController
         {
             StepKind kind = (StepKind)_action.SelectedItem;
             bool isText = kind == StepKind.StopCode || kind == StepKind.FailedOperation;
-            _editorFields.Visible = kind != StepKind.ChangeText;
+            _editorFields.Visible = kind != StepKind.ChangeText && kind != StepKind.DisplayString;
+            _displayStringHost.Visible = kind == StepKind.DisplayString;
             _changeTextEditor.Visible = kind == StepKind.ChangeText;
             _text.Visible = _inputLabel.Visible = isText;
             _inputLabel.Text = kind == StepKind.StopCode ? "要显示的终止代码" : "要显示的文件名或说明";
@@ -2649,31 +2672,40 @@ namespace BsodController
         {
             int index = _steps.SelectedIndex;
             StepKind kind = (StepKind)_action.SelectedItem;
-            bool hasRainbow = IsRainbowStep(_steps.Items.Count - 1);
-            _add.Enabled = !hasRainbow;
-            _add.BaseColor = hasRainbow ? SystemColors.Control : Ui.Accent;
+            int lastIndex = _steps.Items.Count - 1;
+            bool hasFinalStep = IsFinalStep(lastIndex);
+            _add.Enabled = !hasFinalStep;
+            _add.BaseColor = hasFinalStep ? SystemColors.Control : Ui.Accent;
             _up.Enabled = CanMoveStep(index, index - 1);
             _down.Enabled = CanMoveStep(index, index + 1);
             _remove.Enabled = index >= 0;
             _replace.Enabled = CanReplaceStep(index, kind);
             _previewButton.Enabled = _register.Enabled = _steps.Items.Count > 0;
-            _rainbowStatus.Text = hasRainbow ? "请先删除彩虹蓝屏，再添加步骤。" : "彩虹蓝屏固定为最后一步。";
-            _rainbowStatus.Visible = hasRainbow || kind == StepKind.Rainbow;
+            bool hasDisplayString = lastIndex >= 0 && ((CallbackStep)_steps.Items[lastIndex]).Kind == StepKind.DisplayString;
+            _rainbowStatus.Text = hasDisplayString ? "请先删除显示字符串/图片步骤，再添加新步骤。" : hasFinalStep ? "请先删除彩虹蓝屏，再添加步骤。" : "彩虹蓝屏固定为最后一步。";
+            _rainbowStatus.Visible = hasFinalStep || kind == StepKind.Rainbow;
         }
 
-        private bool IsRainbowStep(int index)
+        private static bool RequiresLastPosition(StepKind kind)
         {
-            return index >= 0 && ((CallbackStep)_steps.Items[index]).Kind == StepKind.Rainbow;
+            return kind == StepKind.Rainbow || kind == StepKind.DisplayString;
+        }
+
+        private bool IsFinalStep(int index)
+        {
+            return index >= 0 && index < _steps.Items.Count && RequiresLastPosition(((CallbackStep)_steps.Items[index]).Kind);
         }
 
         private bool CanMoveStep(int index, int target)
         {
-            return index >= 0 && target >= 0 && target < _steps.Items.Count && !IsRainbowStep(index) && !IsRainbowStep(target);
+            return index >= 0 && target >= 0 && target < _steps.Items.Count && !IsFinalStep(index) && !IsFinalStep(target);
         }
 
         private bool CanReplaceStep(int index, StepKind kind)
         {
-            return index >= 0 && !IsRainbowStep(index) && (kind != StepKind.Rainbow || index == _steps.Items.Count - 1);
+            if (index < 0 || index >= _steps.Items.Count) return false;
+            if (IsFinalStep(index)) return index == _steps.Items.Count - 1 && kind == StepKind.DisplayString && ((CallbackStep)_steps.Items[index]).Kind == kind;
+            return !RequiresLastPosition(kind) || index == _steps.Items.Count - 1;
         }
 
         private void LoadSelectedStep()
@@ -2691,6 +2723,7 @@ namespace BsodController
                     _foreground.Value = step.SecondColor;
                 }
                 if (step.Kind == StepKind.ChangeText) _changeTextEditor.LoadTexts(step.ChangeTextTexts, step.ChangeTextMode, step.ChangeTextTargetCount);
+                if (step.Kind == StepKind.DisplayString) _displayStringEditor.LoadConfiguration(step.DisplayStringConfig);
                 UpdateEditor();
             }
             UpdateButtons();
@@ -2714,7 +2747,7 @@ namespace BsodController
             {
                 int index = _steps.SelectedIndex;
                 StepKind kind = (StepKind)_action.SelectedItem;
-                if (replace ? !CanReplaceStep(index, kind) : IsRainbowStep(_steps.Items.Count - 1)) return;
+                if (replace ? !CanReplaceStep(index, kind) : IsFinalStep(_steps.Items.Count - 1)) return;
                 CallbackStep step = new CallbackStep { Kind = kind };
                 switch (step.Kind)
                 {
@@ -2737,6 +2770,9 @@ namespace BsodController
                         CaptureQr();
                         if (_qr == null) throw new InvalidOperationException("二维码画板无效或尚未读取到驱动尺寸。");
                         step.Qr = _qr;
+                        break;
+                    case StepKind.DisplayString:
+                        step.DisplayStringConfig = _displayStringEditor.CaptureConfiguration();
                         break;
                     case StepKind.ChangeText:
                         step.ChangeTextTexts = _changeTextEditor.GetPreviewTexts();
@@ -2789,6 +2825,7 @@ namespace BsodController
         {
             if (_steps.Items.Count == 0) return;
             StringBuilder command = new StringBuilder("RC");
+            bool hasImages = false;
             foreach (CallbackStep step in _steps.Items)
             {
                 if (step.Kind == StepKind.Qr)
@@ -2796,9 +2833,12 @@ namespace BsodController
                     EnsureQrAvailable();
                     if (!_qrEditor.MatchesCurrentDimensions(step.Qr) && (_qrEditorFull == null || !_qrEditorFull.MatchesCurrentDimensions(step.Qr))) throw new InvalidOperationException("二维码尺寸已变更。请重新读取画板图像并更新相应步骤。");
                 }
+                if (step.Kind == StepKind.DisplayString && step.DisplayStringConfig.HasImages) hasImages = true;
                 command.Append(" \"").Append(EscapeRcCommand(step.BuildCommand())).Append('"');
             }
-            _send(command.ToString());
+            if (hasImages && _sendLargeDisplayString != null)
+                _sendLargeDisplayString(command.ToString(), "是否注册当前回调？", "回调已注册");
+            else _send(command.ToString());
         }
 
         private void RunAction(Action action)
@@ -2821,6 +2861,7 @@ namespace BsodController
             public int ChangeTextMode;
             public int ChangeTextTargetCount;
             public string ChangeTextCommand;
+            public DisplayStringsPage.Configuration DisplayStringConfig;
 
             public string BuildCommand()
             {
@@ -2833,6 +2874,7 @@ namespace BsodController
                     case StepKind.Qr: return Qr.BuildCommand();
                     case StepKind.Rainbow: return "RD";
                     case StepKind.ChangeText: return ChangeTextCommand;
+                    case StepKind.DisplayString: return DisplayStringConfig.Command;
                     default: throw new InvalidOperationException("未知的蓝屏回调步骤。");
                 }
             }
@@ -2847,6 +2889,9 @@ namespace BsodController
                     case StepKind.TextColors: snapshot.TextBackground = Color.FromArgb(unchecked((int)FirstColor)); snapshot.Foreground = Color.FromArgb(unchecked((int)SecondColor)); break;
                     case StepKind.Qr: Qr.ApplyToPreview(snapshot); break;
                     case StepKind.Rainbow: snapshot.Rainbow = true; break;
+                    case StepKind.DisplayString:
+                        DisplayStringConfig.ApplyToPreview(snapshot);
+                        break;
                     case StepKind.ChangeText:
                         if (ChangeTextTexts != null)
                         {
@@ -2868,6 +2913,7 @@ namespace BsodController
                     case StepKind.Qr: detail = Qr.Dimensions; break;
                     case StepKind.Rainbow: return LanguageManager.T(StepNames[(int)Kind]);
                     case StepKind.ChangeText: detail = (ChangeTextTexts == null ? 0 : ChangeTextTexts.Count).ToString(CultureInfo.InvariantCulture) + LanguageManager.T(" 条文本"); break;
+                    case StepKind.DisplayString: detail = DisplayStringConfig.Items.Count.ToString(CultureInfo.InvariantCulture); break;
                     default: detail = Text; break;
                 }
                 return LanguageManager.T(StepNames[(int)Kind]) + "  " + detail;
@@ -2975,6 +3021,7 @@ namespace BsodController
         public uint[] QrPixels;
         public readonly List<string> ReplacementTexts = new List<string>();
         public readonly List<PreviewTextItem> DisplayItems = new List<PreviewTextItem>();
+        public readonly List<object> CallbackDisplayItems = new List<object>();
         public readonly List<PreviewImageItem> DisplayImages = new List<PreviewImageItem>();
 
         public static PreviewSnapshot CreateDefault(bool windows7)
@@ -3034,7 +3081,6 @@ namespace BsodController
             FormBorderStyle = FormBorderStyle.FixedSingle;
             WindowState = FormWindowState.Maximized;
             BackColor = Color.Black;
-            ShowIcon = false;
             MaximizeBox = false;
             MinimizeBox = false;
             KeyPreview = true;
@@ -3095,7 +3141,11 @@ namespace BsodController
             e.Graphics.SmoothingMode = SmoothingMode.None;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
             if (_snapshot.Windows7) DrawWindows7(e.Graphics);
-            else DrawModern(e.Graphics);
+            else
+            {
+                DrawModern(e.Graphics);
+                if (_snapshot.Kind == PreviewKind.Full && _snapshot.CallbackDisplayItems.Count > 0) DrawModernDisplayStrings(e.Graphics, _snapshot.CallbackDisplayItems);
+            }
         }
 
         private void DrawWindows7(Graphics graphics)
@@ -3437,38 +3487,49 @@ namespace BsodController
             if (failed) DrawCenteredTextBlock(graphics, ValueAtOrRepeatLast(values, 2, "失败的操作: " + _snapshot.FailedOperation), small, foreground, glyphBackground, ClientSize.Width / 2F, 1460F * sy);
         }
 
-        private void DrawModernDisplayStrings(Graphics graphics)
+        private void DrawModernDisplayStrings(Graphics graphics, IEnumerable<object> ordered = null)
         {
             float scaleX = ClientSize.Width / 1152F;
             float scaleY = ClientSize.Height / 864F;
             float fontScale = Math.Min(scaleX, scaleY);
-            foreach (PreviewTextItem item in _snapshot.DisplayItems)
+            IEnumerable<object> items = ordered;
+            if (items == null)
             {
-                if (item.ClearScreen) Fill(graphics, Opaque(item.ScreenBackground));
-                float fontSize = Math.Max(8F, item.TextSize * fontScale);
-                float x = item.X * scaleX;
-                float y = item.Y * scaleY;
-                Color foreground = item.Rainbow ? Color.White : Opaque(item.TextForeground);
-                Color background = item.Rainbow ? FromHsv(_hue, 1.0, 1.0) : Opaque(item.TextBackground);
-                using (Font font = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel))
-                {
-
-                    DrawTextBlock(graphics, item.Text ?? string.Empty, font, foreground, background, x, y, false);
-                }
+                List<object> combined = new List<object>();
+                combined.AddRange(_snapshot.DisplayItems);
+                combined.AddRange(_snapshot.DisplayImages);
+                items = combined;
             }
-            foreach (PreviewImageItem item in _snapshot.DisplayImages)
+            foreach (object value in items)
             {
-                if (item.ClearScreen) Fill(graphics, Opaque(item.ScreenBackground));
-                if (item.Pixels == null || item.Width <= 0 || item.Height <= 0 || (long)item.Width * item.Height != item.Pixels.Length) continue;
-                using (Bitmap bitmap = new Bitmap(item.Width, item.Height))
+                PreviewTextItem item = value as PreviewTextItem;
+                if (item != null)
+                {
+                    if (item.ClearScreen) Fill(graphics, Opaque(item.ScreenBackground));
+                    float fontSize = Math.Max(8F, item.TextSize * fontScale);
+                    float x = item.X * scaleX;
+                    float y = item.Y * scaleY;
+                    Color foreground = item.Rainbow ? Color.White : Opaque(item.TextForeground);
+                    Color background = item.Rainbow ? FromHsv(_hue, 1.0, 1.0) : Opaque(item.TextBackground);
+                    using (Font font = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel))
+                    {
+
+                        DrawTextBlock(graphics, item.Text ?? string.Empty, font, foreground, background, x, y, false);
+                    }
+                    continue;
+                }
+                PreviewImageItem image = (PreviewImageItem)value;
+                if (image.ClearScreen) Fill(graphics, Opaque(image.ScreenBackground));
+                if (image.Pixels == null || image.Width <= 0 || image.Height <= 0 || (long)image.Width * image.Height != image.Pixels.Length) continue;
+                using (Bitmap bitmap = new Bitmap(image.Width, image.Height))
                 {
                     int pixelIndex = 0;
-                    for (int y = 0; y < item.Height; y++) for (int x = 0; x < item.Width; x++) bitmap.SetPixel(x, y, Color.FromArgb(unchecked((int)item.Pixels[pixelIndex++])));
+                    for (int y = 0; y < image.Height; y++) for (int x = 0; x < image.Width; x++) bitmap.SetPixel(x, y, Color.FromArgb(unchecked((int)image.Pixels[pixelIndex++])));
                     InterpolationMode previous = graphics.InterpolationMode;
                     PixelOffsetMode previousOffset = graphics.PixelOffsetMode;
                     graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
                     graphics.PixelOffsetMode = PixelOffsetMode.Half;
-                    graphics.DrawImage(bitmap, new RectangleF(item.X * scaleX, item.Y * scaleY, Math.Max(1F, item.Width * scaleX), Math.Max(1F, item.Height * scaleY)), new RectangleF(0, 0, item.Width, item.Height), GraphicsUnit.Pixel);
+                    graphics.DrawImage(bitmap, new RectangleF(image.X * scaleX, image.Y * scaleY, Math.Max(1F, image.Width * scaleX), Math.Max(1F, image.Height * scaleY)), new RectangleF(0, 0, image.Width, image.Height), GraphicsUnit.Pixel);
                     graphics.InterpolationMode = previous;
                     graphics.PixelOffsetMode = previousOffset;
                 }
@@ -4661,6 +4722,7 @@ namespace BsodController
 
         private const TextFormatFlags NaturalTextFlags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.PreserveGraphicsClipping;
         private const int CanvasMargin = 12;
+        private readonly bool _useProportionalText;
         private Bitmap _image;
         private Rectangle _imageBounds;
         private bool _drawing;
@@ -4699,13 +4761,14 @@ namespace BsodController
         public event EventHandler ZoomChanged;
         public event EventHandler TextValueChanged;
 
-        public QrCanvasControl(int protocolWidth, int protocolLength)
+        public QrCanvasControl(int protocolWidth, int protocolLength, bool useProportionalText = false)
         {
+            _useProportionalText = useProportionalText;
             DoubleBuffered = true;
             BackColor = Color.White;
             Cursor = Cursors.Cross;
             TabStop = true;
-            ImeMode = ImeMode.On;
+            ImeMode = _useProportionalText ? ImeMode.NoControl : ImeMode.On;
             SetStyle(ControlStyles.Selectable, true);
             _caretTimer = new Timer { Interval = 500 };
             _caretTimer.Tick += delegate
@@ -5027,6 +5090,19 @@ namespace BsodController
             Invalidate();
         }
 
+        public void LoadDisplayPixels(int width, int height, uint[] pixels)
+        {
+            ResizeCanvas(height, width);
+            CancelTextEditor();
+            CommitFloatingSelection();
+            int index = 0;
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) _image.SetPixel(x, y, Color.FromArgb(unchecked((int)pixels[index++])));
+            _selection = Rectangle.Empty;
+            _selectionIsText = false;
+            ClearHistory();
+            Invalidate();
+        }
+
         public uint[] GetArgbPixels()
         {
             CommitTextEditor();
@@ -5194,6 +5270,7 @@ namespace BsodController
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (_useProportionalText && !Focused) return base.ProcessCmdKey(ref msg, keyData);
             Keys key = keyData & Keys.KeyCode;
             bool control = (keyData & Keys.Control) == Keys.Control;
             bool shift = (keyData & Keys.Shift) == Keys.Shift;
@@ -5239,7 +5316,7 @@ namespace BsodController
 
         protected override void OnKeyPress(KeyPressEventArgs e)
         {
-            if (_isEditingText && !char.IsControl(e.KeyChar))
+            if (_isEditingText && (!_useProportionalText || Focused) && !char.IsControl(e.KeyChar))
             {
                 InsertInlineText(e.KeyChar.ToString());
                 e.Handled = true;
@@ -5291,33 +5368,57 @@ namespace BsodController
             {
                 string[] lines = text.Split(new[] { '\n' }, StringSplitOptions.None);
                 int width = 0;
-                foreach (string line in lines) width = Math.Max(width, MeasureNaturalTextWidth(graphics, font, line));
+                foreach (string line in lines) width = Math.Max(width, (int)Math.Ceiling(MeasureNaturalTextWidth(graphics, font, line)));
                 int height = Math.Max(1, lines.Length * GetNaturalTextLineHeight(graphics, font));
                 Rectangle bounds = new Rectangle(point.X, point.Y, Math.Max(1, width), height);
                 return Rectangle.Intersect(new Rectangle(0, 0, _image.Width, _image.Height), bounds);
             }
         }
 
-        private static Font CreateNaturalTextFont(int pixelSize)
+        private Font CreateNaturalTextFont(int pixelSize)
         {
+            if (_useProportionalText) return new Font("Segoe UI", pixelSize, FontStyle.Regular, GraphicsUnit.Pixel);
             return new Font(SystemFonts.MessageBoxFont.FontFamily, Math.Max(1, pixelSize), FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
-        private static int MeasureNaturalTextWidth(IDeviceContext context, Font font, string text)
+        private static StringFormat CreateProportionalTextFormat()
+        {
+            StringFormat format = StringFormat.GenericTypographic;
+            format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+            return format;
+        }
+
+        private float MeasureNaturalTextWidth(Graphics graphics, Font font, string text)
         {
             if (string.IsNullOrEmpty(text)) return 0;
-            return TextRenderer.MeasureText(context, text, font, new Size(32767, 32767), NaturalTextFlags).Width;
+            if (_useProportionalText)
+            {
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using (StringFormat format = CreateProportionalTextFormat())
+                    return graphics.MeasureString(text, font, PointF.Empty, format).Width;
+            }
+            return TextRenderer.MeasureText(graphics, text, font, new Size(32767, 32767), NaturalTextFlags).Width;
         }
 
-        private static int GetNaturalTextLineHeight(IDeviceContext context, Font font)
+        private int GetNaturalTextLineHeight(Graphics graphics, Font font)
         {
-            return Math.Max(1, TextRenderer.MeasureText(context, "Ag", font, new Size(32767, 32767), NaturalTextFlags).Height);
+            if (_useProportionalText) return (int)Math.Ceiling(font.GetHeight(graphics));
+            return Math.Max(1, TextRenderer.MeasureText(graphics, "Ag", font, new Size(32767, 32767), NaturalTextFlags).Height);
         }
 
-        private static void DrawNaturalTextLines(Graphics graphics, string text, Font font, Point origin, Color color)
+        private void DrawNaturalTextLines(Graphics graphics, string text, Font font, Point origin, Color color)
         {
             string[] lines = (text ?? string.Empty).Split(new[] { '\n' }, StringSplitOptions.None);
             int lineHeight = GetNaturalTextLineHeight(graphics, font);
+            if (_useProportionalText)
+            {
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using (StringFormat format = CreateProportionalTextFormat())
+                using (Brush brush = new SolidBrush(color))
+                    for (int i = 0; i < lines.Length; i++)
+                        if (lines[i].Length > 0) graphics.DrawString(lines[i], font, brush, new PointF(origin.X, origin.Y + (i * lineHeight)), format);
+                return;
+            }
             for (int i = 0; i < lines.Length; i++)
             {
                 if (lines[i].Length == 0) continue;
@@ -5736,7 +5837,7 @@ namespace BsodController
                         string prefix = _editingTextValue.Substring(lineStart, partStart - lineStart);
                         string selected = _editingTextValue.Substring(partStart, partEnd - partStart);
                         float x = origin.X + MeasureInlineTextWidth(graphics, font, prefix);
-                        float width = Math.Max(2F, MeasureInlineTextWidth(graphics, font, selected));
+                        float width = Math.Max(2F, _useProportionalText ? origin.X + MeasureInlineTextWidth(graphics, font, prefix + selected) - x : MeasureInlineTextWidth(graphics, font, selected));
                         graphics.FillRectangle(highlight, x, origin.Y + (lineNumber * lineHeight), width, lineHeight);
                     }
                     if (newline >= 0 && selectionStart <= newline && selectionEnd > newline)
@@ -5754,7 +5855,7 @@ namespace BsodController
 
         private Font CreateInlineTextFont()
         {
-            return CreateNaturalTextFont(Math.Max(8, TextSize * _zoom));
+            return CreateNaturalTextFont(Math.Max(_useProportionalText ? 4 : 8, TextSize * _zoom));
         }
 
         private PointF GetInlineTextOrigin()
@@ -5782,7 +5883,7 @@ namespace BsodController
             return new PointF(origin.X + MeasureInlineTextWidth(graphics, font, prefix), origin.Y + (lineNumber * GetNaturalTextLineHeight(graphics, font)));
         }
 
-        private static float MeasureInlineTextWidth(Graphics graphics, Font font, string text)
+        private float MeasureInlineTextWidth(Graphics graphics, Font font, string text)
         {
             if (string.IsNullOrEmpty(text)) return 0F;
             return MeasureNaturalTextWidth(graphics, font, text);
@@ -6384,7 +6485,7 @@ namespace BsodController
         private ColorPickerBox _clearBeforeAllBackground;
         public bool HasPreviewConfiguration { get; private set; }
 
-        public DisplayStringsPage(CommandRequestHandler send, LargeCommandRequestHandler sendLarge, PreviewRequestHandler preview) : base(Program.IsWindows7() ? "显示字符串" : "显示字符串/图片", "每一条都可以保留为文字，或转换成自定义图片画布")
+        public DisplayStringsPage(CommandRequestHandler send, LargeCommandRequestHandler sendLarge, PreviewRequestHandler preview, bool inCallback = false) : base(Program.IsWindows7() ? "显示字符串" : "显示字符串/图片", "每一条都可以保留为文字，或转换成自定义图片画布")
         {
             _send = send;
             _sendLarge = sendLarge;
@@ -6395,7 +6496,7 @@ namespace BsodController
                 return;
             }
             CardPanel card = new CardPanel { Size = new Size(700, 480) };
-            Label title = Ui.Label("DisplayString / DisplayImage", 13F, FontStyle.Bold, Ui.Text);
+            Label title = Ui.Label("显示字符串/图片", 13F, FontStyle.Bold, Ui.Text);
             title.Location = new Point(22, 5);
             card.Controls.Add(title);
             Label hint = Ui.Label("默认 5 条，最多 100 条，可将任意一条转换为图片", 8.8F, FontStyle.Regular, Ui.Muted);
@@ -6446,7 +6547,8 @@ namespace BsodController
             ModernButton apply = new ModernButton { Text = "发送全部内容", Location = new Point(260, 410), Size = new Size(164, 42), Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
             apply.Click += delegate { Apply(); };
             card.Controls.Add(apply);
-            ModernButton previewButton = new ModernButton { Text = "预览", Location = new Point(apply.Right + 20, apply.Top), Size = new Size(100, 42), BaseColor = Ui.CardAlt, Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
+            apply.Visible = !inCallback;
+            ModernButton previewButton = new ModernButton { Text = "预览", Location = new Point(inCallback ? apply.Left : apply.Right + 20, apply.Top), Size = new Size(100, 42), BaseColor = Ui.CardAlt, Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
             previewButton.Click += delegate { PreviewCurrent(); };
             card.Controls.Add(previewButton);
             AddCard(card, true);
@@ -6581,6 +6683,91 @@ namespace BsodController
             }
         }
 
+        internal sealed class Configuration
+        {
+            public readonly List<object> Items = new List<object>();
+            public bool Clear;
+            public bool Loop;
+            public uint Background;
+            public bool HasImages;
+            public string Command;
+
+            public void ApplyToPreview(PreviewSnapshot snapshot)
+            {
+                if (Clear)
+                {
+                    Color color = Color.FromArgb(unchecked((int)Background));
+                    snapshot.CallbackDisplayItems.Add(new PreviewTextItem { Text = " ", TextForeground = color, TextBackground = color, ScreenBackground = color, ClearScreen = true });
+                }
+                foreach (object item in Items) if (!(item is string)) snapshot.CallbackDisplayItems.Add(item);
+            }
+        }
+
+        public Configuration CaptureConfiguration()
+        {
+            Configuration configuration = new Configuration { Clear = _clearBeforeAll.Checked, Loop = _loopAll.Checked, Background = _clearBeforeAllBackground.Value };
+            configuration.Command = BuildModernCommand(out configuration.HasImages);
+            foreach (DisplayStringRow row in _items)
+            {
+                if (row.IsDelay) configuration.Items.Add(row.DelayMilliseconds);
+                else if (row.IsImage) configuration.Items.Add(row.BuildPreviewImageItem());
+                else configuration.Items.Add(row.BuildPreviewItem());
+            }
+            return configuration;
+        }
+
+        public void LoadConfiguration(Configuration configuration)
+        {
+            _clearBeforeAll.Checked = configuration.Clear;
+            _loopAll.Checked = configuration.Loop;
+            _clearBeforeAllBackground.Value = configuration.Background;
+            _rows.SuspendLayout();
+            try
+            {
+                while (_items.Count > configuration.Items.Count) RemoveLast();
+                while (_items.Count < configuration.Items.Count) AddRow();
+                for (int i = 0; i < _items.Count; i++) _items[i].LoadConfigurationItem(configuration.Items[i]);
+            }
+            finally { _rows.ResumeLayout(); }
+        }
+
+        private string BuildModernCommand(out bool hasImage)
+        {
+            hasImage = false;
+            StringBuilder command = new StringBuilder(_loopAll.Checked ? "DS L{" : "DS {");
+            bool hasText = false;
+            bool hasOp = false;
+            uint clearBeforeAllBackground = _clearBeforeAllBackground.Value;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                DisplayStringRow row = _items[i];
+                if (row.IsDelay)
+                {
+                    if (row.DelayMilliseconds.Length == 0) throw new InvalidOperationException("第 " + (i + 1).ToString(CultureInfo.InvariantCulture) + " 条的延迟毫秒数不能为空。");
+                    if (hasOp) command.Append(",");
+                    command.Append("SL ").Append(row.DelayMilliseconds);
+                    hasOp = true;
+                    continue;
+                }
+                if (row.IsImage)
+                {
+                    hasImage = true;
+                    foreach (string part in row.BuildProtocolImageItems())
+                    {
+                        if (hasOp) command.Append(",");
+                        command.Append(part);
+                        hasOp = true;
+                    }
+                    continue;
+                }
+                if (hasOp) command.Append(",");
+                command.Append(row.BuildProtocolItem(_clearBeforeAll.Checked && !hasText, clearBeforeAllBackground));
+                hasText = true;
+                hasOp = true;
+            }
+            return command.Append("}").ToString();
+        }
+
         private void Apply()
         {
             try
@@ -6596,39 +6783,8 @@ namespace BsodController
                     _send(_windows7Row.BuildProtocolCommand(), "Windows 7 DisplayString 配置已发送");
                     return;
                 }
-                StringBuilder command = new StringBuilder(_loopAll.Checked ? "DS L{" : "DS {");
-                bool hasText = false;
-                bool hasImage = false;
-                bool hasOp = false;
-                uint clearBeforeAllBackground = _clearBeforeAllBackground.Value;
-                for (int i = 0; i < _items.Count; i++)
-                {
-                    DisplayStringRow row = _items[i];
-                    if (row.IsDelay)
-                    {
-                        if (row.DelayMilliseconds.Length == 0) throw new InvalidOperationException("第 " + (i + 1).ToString(CultureInfo.InvariantCulture) + " 条的延迟毫秒数不能为空。");
-                        if (hasOp) command.Append(",");
-                        command.Append("SL ").Append(row.DelayMilliseconds);
-                        hasOp = true;
-                        continue;
-                    }
-                    if (row.IsImage)
-                    {
-                        hasImage = true;
-                        foreach (string part in row.BuildProtocolImageItems())
-                        {
-                            if (hasOp) command.Append(",");
-                            command.Append(part);
-                            hasOp = true;
-                        }
-                        continue;
-                    }
-                    if (hasOp) command.Append(",");
-                    command.Append(row.BuildProtocolItem(_clearBeforeAll.Checked && !hasText, clearBeforeAllBackground));
-                    hasText = true;
-                    hasOp = true;
-                }
-                command.Append("}");
+                bool hasImage;
+                string command = BuildModernCommand(out hasImage);
                 if (hasImage) _sendLarge(command.ToString(), "是否发送当前配置？\n命令长度:" + command.Length.ToString(CultureInfo.InvariantCulture) + " 字符", "DisplayString / DisplayImage 配置已发送");
                 else _send(command.ToString(), "DisplayString 配置已发送");
             }
@@ -6685,12 +6841,7 @@ namespace BsodController
             parameters.Controls.Add(_background);
             _clear = Ui.CheckBox("绘制前清屏", false);
             _clear.Margin = new Padding(8, 29, 4, 0);
-            _clear.CheckedChanged += delegate
-            {
-                if (!_clear.Checked) return;
-                DialogResult result = LanguageManager.Show(FindForm(), "图片会在文字之后绘制\n\n勾选“绘制前清屏”会先清除屏幕，因此之前绘制的文字也会被清除\n仍要勾选吗？", "确认图片清屏", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                if (result != DialogResult.Yes) _clear.Checked = false;
-            };
+            _clear.CheckedChanged += ConfirmClear;
             parameters.Controls.Add(_clear);
             ModernButton rebuild = CreateToolbarButton("重建画布", 96);
             rebuild.Margin = new Padding(8, 20, 4, 0);
@@ -6772,7 +6923,7 @@ namespace BsodController
                 BorderStyle = BorderStyle.FixedSingle
             };
             Controls.Add(_canvasHost);
-            _canvas = new QrCanvasControl(8, 8)
+            _canvas = new QrCanvasControl(8, 8, true)
             {
                 Location = new Point(8, 8),
                 PrimaryColor = Color.Black,
@@ -6800,6 +6951,13 @@ namespace BsodController
         }
 
         public bool ClearScreen { get { return _clear.Checked; } }
+
+        private void ConfirmClear(object sender, EventArgs e)
+        {
+            if (!_clear.Checked) return;
+            DialogResult result = LanguageManager.Show(FindForm(), "图片会在文字之后绘制\n\n勾选“绘制前清屏”会先清除屏幕，因此之前绘制的文字也会被清除\n仍要勾选吗？", "确认图片清屏", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (result != DialogResult.Yes) _clear.Checked = false;
+        }
 
         public List<string> BuildProtocolItems()
         {
@@ -6846,6 +7004,19 @@ namespace BsodController
                 ScreenBackground = Color.FromArgb(unchecked((int)_background.Value)),
                 ClearScreen = _clear.Checked
             };
+        }
+
+        public void LoadPreviewItem(PreviewImageItem item)
+        {
+            _width.Value = item.Width;
+            _height.Value = item.Height;
+            _x.Value = item.X;
+            _y.Value = item.Y;
+            _background.Value = unchecked((uint)item.ScreenBackground.ToArgb());
+            _clear.CheckedChanged -= ConfirmClear;
+            _clear.Checked = item.ClearScreen;
+            _clear.CheckedChanged += ConfirmClear;
+            _canvas.LoadDisplayPixels(item.Width, item.Height, item.Pixels);
         }
 
         private void RebuildCanvas()
@@ -6955,6 +7126,7 @@ namespace BsodController
                 ForeColor = Ui.Text,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = new Font("Segoe UI", 9.5F),
+                ImeMode = ImeMode.Disable,
                 ThousandsSeparator = false
             };
         }
@@ -7119,6 +7291,24 @@ namespace BsodController
                 ClearScreen = _clear.Checked,
                 VgaText = false
             };
+        }
+
+        public void LoadConfigurationItem(object configuration)
+        {
+            PreviewImageItem image = configuration as PreviewImageItem;
+            string delay = configuration as string;
+            SetImageMode(image != null);
+            if (image != null) { _imageEditor.LoadPreviewItem(image); return; }
+            if (delay != null) { SetDelayMode(true); _delayText.Text = delay; return; }
+            PreviewTextItem item = (PreviewTextItem)configuration;
+            _text.Text = item.Text;
+            _textSize.Value = item.TextSize;
+            _x.Value = item.X;
+            _y.Value = item.Y;
+            _textBack.Value = unchecked((uint)item.TextBackground.ToArgb());
+            _textFore.Value = unchecked((uint)item.TextForeground.ToArgb());
+            _background.Value = unchecked((uint)item.ScreenBackground.ToArgb());
+            _clear.Checked = item.ClearScreen;
         }
 
         public List<string> BuildProtocolImageItems()
