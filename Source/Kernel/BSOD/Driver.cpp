@@ -2687,8 +2687,7 @@ NTSTATUS InstallBcpDisplayErrorInformationModernizedHook(PVOID BcpDisplayErrorIn
     LogPrintf(77, 0, "InstallBcpDisplayErrorInformationModernizedHook Succeeded!\n");
     return STATUS_SUCCESS;
 }
-VOID BackupOriginalGP_RECT_DESC()
-{
+VOID BackupOriginalGP_RECT_DESC() {
     if (winver < WIN_10 || BgInternal_0xF8 == NULL) return;
     __try {
         PGP_RECT_DESC Data = *(PGP_RECT_DESC*)BgInternal_0xF8;
@@ -2700,8 +2699,7 @@ VOID BackupOriginalGP_RECT_DESC()
         RtlZeroMemory(&OriginalSrc, sizeof(GP_RECT_DESC));
     }
 }
-NTSTATUS CreateOrClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
-{
+NTSTATUS CreateOrClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     UNREFERENCED_PARAMETER(DeviceObject);
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
@@ -2921,8 +2919,7 @@ VOID Thread(PVOID) {
         }
     }
 }
-VOID UninstallWin7StopCodeHook()
-{
+VOID UninstallWin7StopCodeHook() {
     if (!g_Win7StopCodeHooked) return;
     KIRQL oldIrql;
     KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
@@ -3192,8 +3189,7 @@ ULONG_PTR Display(ULONG_PTR) {
     else WriteVGAVideoMemory(VGAString, VGABackColor, VGAForeColor, VGABlink);
     return 0;
 }
-VOID FreeCommands()
-{
+VOID FreeCommands() {
     if (!g_RCListInit) return;
     while (!IsListEmpty(&g_RCCmdList)) {
         PLIST_ENTRY e = RemoveHeadList(&g_RCCmdList);
@@ -3227,8 +3223,7 @@ static ULONG DecodeEscapedAnsi(CHAR* text, ULONG length) {
     }
     return out;
 }
-static ULONG UTF8ToUTF16(const CHAR* src, ULONG srcLen, WCHAR* dst, ULONG dstMaxChars)
-{
+static ULONG UTF8ToUTF16(const CHAR* src, ULONG srcLen, WCHAR* dst, ULONG dstMaxChars) {
     ULONG i = 0, j = 0;
     while (i < srcLen) {
         UCHAR c = (UCHAR)src[i];
@@ -4282,8 +4277,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
     }
     return STATUS_SUCCESS;
 }
-NTSTATUS DeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
-{
+NTSTATUS DeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG length = 0;
@@ -4312,8 +4306,7 @@ NTSTATUS Write(struct _DEVICE_OBJECT* DeviceObject, struct _IRP* Irp) {
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return status;
 }
-NTSTATUS Read(PDEVICE_OBJECT DeviceObject, PIRP Irp)
-{
+NTSTATUS Read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG bytesToRead = stack->Parameters.Read.Length;
     PVOID systemBuffer = Irp->AssociatedIrp.SystemBuffer;
@@ -4335,7 +4328,7 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
     }
     LogPrintf(77, 0, "\nCustomBSOD Driver Unloaded\n");
     ExFreePool(g_LogBuf);
-
+    g_LogBuf = NULL;
 }
 NTSTATUS CheckBuffer(PCHAR Buffer, PDRIVER_OBJECT DriverObject) {
     PCHAR cursor = Buffer;
@@ -4344,7 +4337,7 @@ NTSTATUS CheckBuffer(PCHAR Buffer, PDRIVER_OBJECT DriverObject) {
     ULONG zeroRunLength;
     ULONG lineIndex;
     ULONG nameIndex;
-    CHAR functionName[32];
+    CHAR functionName[128];
     while (cursor && *cursor)
     {
         for (lineEnd = cursor; *lineEnd && *lineEnd != '\n'; lineEnd++);
@@ -4372,6 +4365,7 @@ NTSTATUS CheckBuffer(PCHAR Buffer, PDRIVER_OBJECT DriverObject) {
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
     g_LogBuf = (CHAR*)ExAllocatePool(NonPagedPool, g_LogBufSize);
+    if (!g_LogBuf) return STATUS_INSUFFICIENT_RESOURCES;
     LogPrintf(77, 0, "\nCustomBSOD Driver Loaded\n");
     NTSTATUS status;
     PDEVICE_OBJECT DeviceObject = NULL;
@@ -4380,6 +4374,8 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     status = IoCreateDevice(DriverObject, 0, &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &DeviceObject);
     if (!NT_SUCCESS(status))
     {
+        ExFreePool(g_LogBuf);
+        g_LogBuf = NULL;
         if (status == STATUS_OBJECT_NAME_COLLISION) {
             LogPrintf(77, 0, "Driver Already Loaded, Unloading...\n");
             return 0xC00000FF;
@@ -4392,15 +4388,17 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     WindowsUBR = GetWindowsUBR();
     winver = DetectWindowsVersion();
     LogPrintf(77, 0, "\nWindows Version: %d\n\nUBR: %d\n\n", winver, WindowsUBR);
-    status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\nBcpDisplayErrorInformationModernized: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBcpDisplayErrorInformationModernized(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered());
+    status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\n*BcpDisplayErrorInformationModernized: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBcpDisplayErrorInformationModernized(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered());
     if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_1 Failed\n"); return status; }
     status = RtlStringCchPrintfA(buf2, RTL_NUMBER_OF(buf2), "&VidDisplayString: 0x%p\nBgpGxDrawRectangle: 0x%p\nKiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\n\nVariables:\n\n*FeatureEnabledBsodRejuvenation: 0x%p\nBcpCursor: 0x%p\n&curr_x: 0x%p\n&curr_y: 0x%p\n#BgInternal_0xF8: 0x%p\nKeActiveProcessors: 0x%p\nKiBugCheckDriver: 0x%p\n\n", FindVidDisplayString(), FindBgpGxDrawRectangle(), FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindFeatureEnabledBsodRejuvenation(), FindBcpCursor(), Findcurr_xy(TRUE), Findcurr_xy(FALSE), FindBgInternal_0xF8(), FindKeActiveProcessors(), FindKiBugCheckDriver());
     if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_2 Failed\n"); return status; }
     LogPrintf(77, 0, "%s", buf1);
     LogPrintf(77, 0, "%s", buf2);
     if (winver > WIN_7) {
-        CheckBuffer(buf1, DriverObject);
-        CheckBuffer(buf2, DriverObject);
+        status = CheckBuffer(buf1, DriverObject);
+        if (!NT_SUCCESS(status)) return status;
+        status = CheckBuffer(buf2, DriverObject);
+        if (!NT_SUCCESS(status)) return status;
     }
     g_BgpClearScreen = FindBgpClearScreen();
     g_BgpTxtDisplayCharacter = FindBgpTxtDisplayCharacter();
@@ -4416,11 +4414,15 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     pVGABuffer = (PUCHAR)MmMapIoSpace(physAddr, 8000, MmNonCached);
     if (!pVGABuffer) {
         LogPrintf(77, 0, "MmMapIoSpace Failed\n");
+        ExFreePool(g_LogBuf);
+        g_LogBuf = NULL;
         return STATUS_UNSUCCESSFUL;
     }
     status = IoCreateSymbolicLink(&linkName, &name);
     if (!NT_SUCCESS(status)) {
         LogPrintf(77, 0, "IoCreateSymbolicLink Failed\n");
+        ExFreePool(g_LogBuf);
+        g_LogBuf = NULL;
         MmUnmapIoSpace(pVGABuffer, 8000);
         pVGABuffer = NULL;
         IoDeleteDevice(DeviceObject);
