@@ -3,6 +3,7 @@
 #include <ntintsafe.h>
 #include <ntstrsafe.h>
 #if NTDDI_VERSION >= 0x06010000
+#include <intrin.h>
 #pragma intrinsic(_disable)
 #endif
 typedef struct _HOOK_INFO {
@@ -116,8 +117,12 @@ extern "C" NTKERNELAPI VOID NTAPI InbvInstallDisplayStringFilter(VOID(NTAPI* Dis
 extern "C" NTKERNELAPI BOOLEAN NTAPI InbvEnableDisplayString(BOOLEAN Enable);
 extern "C" NTKERNELAPI VOID NTAPI InbvSetScrollRegion(ULONG Left, ULONG Top, ULONG Right, ULONG Bottom);
 extern "C" NTKERNELAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID* BaseOfImage);
-extern "C" NTKERNELAPI USHORT NTAPI KeCopyAffinityEx(VOID* Destination, const USHORT* Source);
-extern "C" NTKERNELAPI ULONG NTAPI KeRemoveProcessorAffinityEx(VOID* Affinity, ULONG ProcessorNumber);
+typedef USHORT(NTAPI* _KeCopyAffinityEx)(LONG64 Destination, USHORT* Source);
+typedef ULONG(NTAPI* _KeRemoveProcessorAffinityEx)(USHORT Affinity, int ProcessorNumber);
+typedef ULONG(NTAPI* _KeGetCurrentProcessorNumberEx)(PPROCESSOR_NUMBER ProcNumber);
+_KeCopyAffinityEx KeCopyAffinityEx = NULL;
+_KeRemoveProcessorAffinityEx KeRemoveProcessorAffinityEx = NULL;
+_KeGetCurrentProcessorNumberEx __KeGetCurrentProcessorNumberEx = NULL;
 NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen);
 #define IOCTL_CUSTOMBSOD_GET_LOG CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 static KSPIN_LOCK g_LogLock;
@@ -396,7 +401,7 @@ NTSTATUS WriteMemory(PVOID Address, PVOID Buffer, ULONG Size) {
     PMDL mdl = IoAllocateMdl(Address, Size, FALSE, FALSE, NULL);
     if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
     __try {
-        MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+        MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         LogPrintf(77, 0, "WriteMemory Failed! Status:0x%08X\n", GetExceptionCode());
@@ -987,7 +992,7 @@ ULONG_PTR Freeze(ULONG_PTR IRQL) {
 }
 ULONG_PTR Disable(ULONG_PTR IRQL) {
     if (Paused || Disabled) return 0;
-#if NTDDI_VERSION > 0x06010000
+#if NTDDI_VERSION >= 0x06010000
     _disable();
 #else
     UCHAR cli[] = { 0xFA, 0xC3 };
@@ -1002,19 +1007,19 @@ ULONG_PTR Disable(ULONG_PTR IRQL) {
 }
 VOID PauseCPU() {
     if (Paused) return;
-#if NTDDI_VERSION >= 0x06010000
-    ((VOID(*)(LONGLONG))FindKiSetDebuggerOwner())((LONGLONG)KeGetPcr()->CurrentPrcb);
-    UCHAR affinity[sizeof(KAFFINITY_EX) + 8];
-    RtlZeroMemory(affinity, sizeof(KAFFINITY_EX));
-    PVOID KeActiveProcessors = FindKeActiveProcessors();
-    KeCopyAffinityEx(affinity, (USHORT*)KeActiveProcessors);
-    KeRemoveProcessorAffinityEx(affinity, KeGetCurrentProcessorNumberEx(NULL));
-    KeIpiGenericCall(Disable, HIGH_LEVEL);
-    ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
-    KeStallExecutionProcessor(1000000);
-    InbvAcquireDisplayOwnership();
-    Paused = TRUE;
-#endif
+    if (winver > WIN_7) {
+        KeIpiGenericCall(Disable, HIGH_LEVEL);
+        ((VOID(*)(LONGLONG))FindKiSetDebuggerOwner())((LONGLONG)KeGetPcr()->CurrentPrcb);
+        UCHAR affinity[sizeof(KAFFINITY_EX) + 8];
+        RtlZeroMemory(affinity, sizeof(KAFFINITY_EX));
+        PVOID KeActiveProcessors = FindKeActiveProcessors();
+        KeCopyAffinityEx((LONG64)affinity, (USHORT*)KeActiveProcessors);
+        KeRemoveProcessorAffinityEx((USHORT)affinity, __KeGetCurrentProcessorNumberEx(NULL));
+        ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
+        KeStallExecutionProcessor(1000000);
+        InbvAcquireDisplayOwnership();
+        Paused = TRUE;
+    }
 }
 VOID UninstallKeGetBugMessageTextHook()
 {
@@ -2842,22 +2847,21 @@ VOID DisplayString(PWSTR String, ULONG TextSize, ULONG TbackColor, ULONG TforeCo
         *g_tbcolor = TbackColor;
         *g_tfcolor = TforeColor;
     }
-    g_LogBufSize = 0;
     WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
+    PauseCPU();
     ULONG BcpCursor[] = { X, Y, winver >= WIN_11_25H2 ? (winver == WIN_11_26H1 ? Y : 0) : X };
     WriteMemory(FindBcpCursor(), BcpCursor, sizeof(BcpCursor));
     UNICODE_STRING Text;
     RtlInitUnicodeString(&Text, String);
-    PauseCPU();
     NTUNICODE_STRING NTText = { Text.Length, Text.MaximumLength, 0, Text.Buffer };
     ((VOID(*)())FindBgpFwAcquireLock())();
     if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(backgroundColor);
     _BcpDisplayCriticalString BcpDisplayCriticalString = (_BcpDisplayCriticalString)g_BcpDisplayCriticalString;
     BcpDisplayCriticalString(&NTText, TextSize, 0, 2);
     WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
+    g_LogBufSize = 0;
 }
 VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULONG H, BOOLEAN ClearScreen) {
-    g_LogBufSize = 0;
     WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
     PauseCPU();
     if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(bgColor);
@@ -2875,6 +2879,7 @@ VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULON
     pDstInfo.DstY = Y;
     BgpGxDrawRectangle(&pSrcInfo, &pDstInfo);
     WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
+    g_LogBufSize = 0;
 }
 VOID DisplayString7(ULONG BgLeft, ULONG BgTop, ULONG BgRight, ULONG BgBottom, ULONG BgColor, ULONG TextColor, ULONG SRLeft, ULONG SRTop, ULONG SRRight, ULONG SRBottom, USHORT X, USHORT Y, PCSTR String, BOOLEAN ClearScreen, ULONG BgColorEx = NULL, ULONG TextColorEx = NULL) {
     KeIpiGenericCall(Disable, HIGH_LEVEL);
@@ -4254,7 +4259,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
         }
         else if (p[0] == 'B' && p[1] == 'C') { //BugCheck
-            KeBugCheck(0);
+            KeBugCheck(APC_INDEX_MISMATCH);
         }
         else if (p[0] == 'F' && p[1] == 'H') { //Flush
             WCHAR buffer[7] = { L'\\', L'?', L'?', L'\\', L'C', L':', L'\0' };
@@ -4374,13 +4379,15 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     status = IoCreateDevice(DriverObject, 0, &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &DeviceObject);
     if (!NT_SUCCESS(status))
     {
-        ExFreePool(g_LogBuf);
-        g_LogBuf = NULL;
         if (status == STATUS_OBJECT_NAME_COLLISION) {
             LogPrintf(77, 0, "Driver Already Loaded, Unloading...\n");
+            ExFreePool(g_LogBuf);
+            g_LogBuf = NULL;
             return 0xC00000FF;
         }
         LogPrintf(77, 0, "IoCreateDevice Failed: 0x%08X\n", status);
+        ExFreePool(g_LogBuf);
+        g_LogBuf = NULL;
         return status;
     }
     CHAR buf1[1024];
@@ -4408,6 +4415,13 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     g_BcpDisplayErrorInformationModernized = FindBcpDisplayErrorInformationModernized();
     g_VidDisplayString = FindVidDisplayString();
     BgInternal_0xF8 = FindBgInternal_0xF8();
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, L"KeCopyAffinityEx");
+    KeCopyAffinityEx = (_KeCopyAffinityEx)MmGetSystemRoutineAddress(&u);
+    RtlInitUnicodeString(&u, L"KeRemoveProcessorAffinityEx");
+    KeRemoveProcessorAffinityEx = (_KeRemoveProcessorAffinityEx)MmGetSystemRoutineAddress(&u);
+    RtlInitUnicodeString(&u, L"KeGetCurrentProcessorNumberEx");
+    __KeGetCurrentProcessorNumberEx = (_KeGetCurrentProcessorNumberEx)MmGetSystemRoutineAddress(&u);
     BackupOriginalGP_RECT_DESC();
     PHYSICAL_ADDRESS physAddr;
     physAddr.QuadPart = 0xB8000;
