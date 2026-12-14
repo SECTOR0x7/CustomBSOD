@@ -1,9 +1,10 @@
 #include <ntifs.h>
 #include <ntimage.h>
-#include <intrin.h>
 #include <ntintsafe.h>
 #include <ntstrsafe.h>
+#if NTDDI_VERSION >= 0x06010000
 #pragma intrinsic(_disable)
+#endif
 typedef struct _HOOK_INFO {
     PVOID TargetAddress;
     PUCHAR OriginalCode;
@@ -45,6 +46,7 @@ typedef struct _RC_CMD_NODE {
 static LIST_ENTRY g_RCCmdList;
 typedef enum _WINDOWS_VERSION {
     WIN_UNKNOWN = 0,
+    WIN_VISTA,
     WIN_7,
     WIN_8,
     WIN_10,
@@ -57,7 +59,7 @@ typedef enum _WINDOWS_VERSION {
     WIN_11_UNKNOWN
 } WINDOWS_VERSION;
 ULONG WindowsUBR = 0;
-WINDOWS_VERSION winver = {};
+WINDOWS_VERSION winver = WIN_UNKNOWN;
 static KBUGCHECK_REASON_CALLBACK_RECORD CallbackRecord = { 0 };
 BOOLEAN CallbackRegistered = FALSE;
 ULONG* g_tbcolor = NULL;
@@ -70,6 +72,7 @@ PVOID g_BcpDisplayCriticalString = NULL;
 PVOID g_BcpDisplayCriticalStringCentered = NULL;
 PVOID g_BgpGxDrawRectangle = NULL;
 PVOID g_BcpDisplayErrorInformationModernized = NULL;
+PVOID g_VidDisplayString = NULL;
 PVOID BgInternal_0xF8 = NULL;
 static HOOK_INFO g_KeGetBugMessageTextHookInfo = { NULL, NULL, 0, NULL, FALSE, NULL };
 static HOOK_INFO g_BgpClearScreenHookInfo = { NULL, NULL, 0, NULL, FALSE, NULL };
@@ -77,6 +80,7 @@ static HOOK_INFO g_BgpTxtDisplayCharacterHookInfo = { NULL, NULL, 0, NULL, FALSE
 static HOOK_INFO g_BcpDisplayCriticalStringHookInfo = { NULL, NULL, 0, NULL, FALSE, NULL };
 static HOOK_INFO g_BgpFwDisplayBugCheckScreenHookInfo = { NULL, NULL, 0, NULL, FALSE, NULL };
 static HOOK_INFO g_BcpDisplayErrorInformationModernizedHookInfo = { NULL, NULL, 0, NULL, FALSE, NULL };
+static HOOK_INFO g_VidDisplayStringHookInfo = { NULL, NULL, 0, NULL, FALSE, NULL };
 static PVOID  g_Win7StopCodeHookTarget = NULL;
 static PUCHAR g_Win7StopCodeOrigCode = NULL;
 static SIZE_T g_Win7StopCodeOrigSize = 0;
@@ -93,6 +97,8 @@ ULONG VGAForeColor = NULL;
 BOOLEAN VGABlink = FALSE;
 BOOLEAN VGA80x25 = FALSE;
 BOOLEAN VGARainbow = FALSE;
+BOOLEAN Disabled = FALSE;
+BOOLEAN Froze = FALSE;
 BOOLEAN Paused = FALSE;
 GP_RECT_DESC OriginalSrc = { 0, 0, 0, 0, 0, 0, NULL };
 static BOOLEAN g_RCListInit = FALSE;
@@ -101,7 +107,14 @@ static BOOLEAN g_RCRegistered = FALSE;
 static PDEVICE_OBJECT g_RCDevice = NULL;
 typedef NTSTATUS(*_BcpDisplayCriticalString)(PNTUNICODE_STRING String, ULONG TextSize, ULONG64 Reserved, ULONG DisplayType);
 typedef NTSTATUS(*_BgpGxDrawRectangle)(PGP_RECT_DESC pSrcInfo, PGP_DST_INFO pDstInfo);
-extern "C" NTKERNELAPI NTSTATUS InbvAcquireDisplayOwnership();
+extern "C" NTKERNELAPI VOID NTAPI InbvAcquireDisplayOwnership();
+extern "C" NTKERNELAPI BOOLEAN NTAPI InbvResetDisplay();
+extern "C" NTKERNELAPI BOOLEAN NTAPI InbvDisplayString(PCSTR String);
+extern "C" NTKERNELAPI VOID NTAPI InbvSolidColorFill(ULONG Left, ULONG Top, ULONG Right, ULONG Bottom, ULONG Color);
+extern "C" NTKERNELAPI VOID NTAPI InbvSetTextColor(ULONG Color);
+extern "C" NTKERNELAPI VOID NTAPI InbvInstallDisplayStringFilter(VOID(NTAPI* DisplayFilter)(PCSTR* String));
+extern "C" NTKERNELAPI BOOLEAN NTAPI InbvEnableDisplayString(BOOLEAN Enable);
+extern "C" NTKERNELAPI VOID NTAPI InbvSetScrollRegion(ULONG Left, ULONG Top, ULONG Right, ULONG Bottom);
 extern "C" NTKERNELAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID* BaseOfImage);
 extern "C" NTKERNELAPI USHORT NTAPI KeCopyAffinityEx(VOID* Destination, const USHORT* Source);
 extern "C" NTKERNELAPI ULONG NTAPI KeRemoveProcessorAffinityEx(VOID* Affinity, ULONG ProcessorNumber);
@@ -160,6 +173,167 @@ static VOID LogPrintf(ULONG Component, ULONG Level, const CHAR* Format, ...) {
     KeReleaseSpinLock(&g_LogLock, irql);
     if (freeText) ExFreePool(pText);
 }
+#if NTDDI_VERSION < 0x06010000
+static int ScanIsSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' ||
+        c == '\n' || c == '\v' || c == '\f';
+}
+static int ScanDigit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int sscanf_s(const char* buffer, const char* format, ...)
+{
+    va_list args;
+    const char* p;
+    const char* f;
+    const char* start;
+    int count = 0;
+    int width, skip, length, base, negative, digit;
+    int n, i;
+    char spec;
+    char* dest;
+    unsigned int size;
+    unsigned __int64 value;
+    if (!buffer || !format) return -1;
+    p = buffer;
+    f = format;
+    va_start(args, format);
+    while (*f) {
+        if (ScanIsSpace(*f)) {
+            while (ScanIsSpace(*f)) f++;
+            while (ScanIsSpace(*p)) p++;
+            continue;
+        }
+        if (*f != '%') {
+            if (*p != *f) break;
+            p++;
+            f++;
+            continue;
+        }
+        f++;
+        if (*f == '%') {
+            if (*p != '%') break;
+            p++;
+            f++;
+            continue;
+        }
+        skip = 0;
+        width = 0;
+        length = 0;
+        if (*f == '*') {
+            skip = 1;
+            f++;
+        }
+        while (*f >= '0' && *f <= '9') {
+            if (width > (0x7FFFFFFF - (*f - '0')) / 10) goto Exit;
+            width = width * 10 + (*f++ - '0');
+        }
+        if (!width) width = 0x7FFFFFFF;
+        if (*f == 'h') {
+            f++;
+            length = -1;
+            if (*f == 'h') { length = -2; f++; }
+        }
+        else if (*f == 'l') {
+            f++;
+            length = 1;
+            if (*f == 'l') { length = 2; f++; }
+        }
+        else if (*f == 'I' && f[1] == '6' && f[2] == '4') {
+            length = 2;
+            f += 3;
+        }
+        else if (*f == 'I' && f[1] == '3' && f[2] == '2') {
+            f += 3;
+        }
+        if (!*f) break;
+        spec = *f++;
+        if (spec != 'c') while (ScanIsSpace(*p)) p++;
+        if (spec == 's' || spec == 'c') {
+            if (length != 0) break;
+            if (spec == 'c' && width == 0x7FFFFFFF) width = 1;
+            start = p;
+            n = 0;
+            while (*p && n < width) {
+                if (spec == 's' && ScanIsSpace(*p)) break;
+                p++;
+                n++;
+            }
+            if (!n || (spec == 'c' && n != width)) break;
+            if (!skip) {
+                dest = va_arg(args, char*);
+                size = va_arg(args, unsigned int);
+                if (!dest || !size) break;
+                if ((unsigned int)n > size || (spec == 's' && (unsigned int)n >= size)) {
+                    if (spec == 's') dest[0] = '\0';
+                    break;
+                }
+                for (i = 0; i < n; i++) dest[i] = start[i];
+                if (spec == 's') dest[n] = '\0';
+                count++;
+            }
+            continue;
+        }
+        if (spec != 'd' && spec != 'i' && spec != 'u' && spec != 'x' && spec != 'X' && spec != 'o') break;
+        base = 10;
+        negative = 0;
+        value = 0;
+        n = 0;
+        if (*p == '-' || *p == '+') {
+            negative = (*p == '-');
+            p++;
+            width--;
+        }
+        if (spec == 'x' || spec == 'X') base = 16;
+        else if (spec == 'o') base = 8;
+        else if (spec == 'i') if (*p == '0') base = 8;
+        if ((spec == 'i' || base == 16) && width >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            base = 16;
+            p += 2;
+            width -= 2;
+        }
+        while (*p && width > 0) {
+            digit = ScanDigit(*p);
+            if (digit < 0 || digit >= base) break;
+            if (value > ((unsigned __int64)-1 - digit) / base) goto Exit;
+            value = value * base + digit;
+            p++;
+            width--;
+            n++;
+        }
+        if (!n) break;
+        if (negative) value = 0 - value;
+        if (skip) continue;
+        if (spec == 'd' || spec == 'i') {
+            switch (length) {
+            case -2: *va_arg(args, signed char*) = (signed char)value; break;
+            case -1: *va_arg(args, short*) = (short)value; break;
+            case 1: *va_arg(args, long*) = (long)value; break;
+            case 2: *va_arg(args, __int64*) = (__int64)value; break;
+            default: *va_arg(args, int*) = (int)value; break;
+            }
+        }
+        else {
+            switch (length) {
+            case -2: *va_arg(args, unsigned char*) = (unsigned char)value; break;
+            case -1: *va_arg(args, unsigned short*) = (unsigned short)value; break;
+            case 1: *va_arg(args, unsigned long*) = (unsigned long)value; break;
+            case 2: *va_arg(args, unsigned __int64*) = value; break;
+            default: *va_arg(args, unsigned int*) = (unsigned int)value; break;
+            }
+        }
+        count++;
+    }
+Exit:
+    va_end(args);
+    return count;
+}
+#endif
 ULONG GetWindowsUBR()
 {
     UNICODE_STRING KeyName;
@@ -185,6 +359,7 @@ WINDOWS_VERSION DetectWindowsVersion() {
     RTL_OSVERSIONINFOW ver = { 0 };
     ver.dwOSVersionInfoSize = sizeof(ver);
     RtlGetVersion(&ver);
+    if (ver.dwMajorVersion == 6 && ver.dwMinorVersion == 0) return WIN_VISTA;
     if (ver.dwMajorVersion == 6 && ver.dwMinorVersion == 1) return WIN_7;
     if (ver.dwMajorVersion == 6 && (ver.dwMinorVersion == 2 || ver.dwMinorVersion == 3)) return WIN_8;
     if (ver.dwMajorVersion >= 10)
@@ -221,7 +396,7 @@ NTSTATUS WriteMemory(PVOID Address, PVOID Buffer, ULONG Size) {
     PMDL mdl = IoAllocateMdl(Address, Size, FALSE, FALSE, NULL);
     if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
     __try {
-        MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
+        MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         LogPrintf(77, 0, "WriteMemory Failed! Status:0x%08X\n", GetExceptionCode());
@@ -283,7 +458,7 @@ NTSTATUS ConvertCharToPwchar(__in PCHAR AnsiStr, __deref_out PWCHAR* UnicodeBuff
 VOID FreePwchar(PWCHAR UnicodeBuffer)
 {
     if (UnicodeBuffer) {
-        UNICODE_STRING str = {};
+        UNICODE_STRING str = { 0 };
         str.Buffer = UnicodeBuffer;
         RtlFreeUnicodeString(&str);
     }
@@ -324,29 +499,27 @@ BOOLEAN GetNtTextRange(PNT_TEXT_RANGE TextRange)
     }
     return FALSE;
 }
-PVOID FindFunction(UCHAR* pattern, ULONG patternSize, UCHAR* pattern2 = NULL, ULONG patternSize2 = NULL, UCHAR* pattern3 = NULL, ULONG patternSize3 = NULL, UCHAR* pattern4 = NULL, ULONG patternSize4 = NULL, UCHAR* pattern5 = NULL, ULONG patternSize5 = NULL, UCHAR* pattern6 = NULL, ULONG patternSize6 = NULL) {
+PVOID FindFunction(UCHAR* pattern, size_t patternSize, ...) {
     NT_TEXT_RANGE textRange = { 0 };
     if (!GetNtTextRange(&textRange)) return NULL;
     if (!textRange.Base) return NULL;
-    if (textRange.Size < patternSize) return NULL;
-    if (pattern2 && textRange.Size < patternSize2) return NULL;
-    if (pattern3 && textRange.Size < patternSize3) return NULL;
-    if (pattern4 && textRange.Size < patternSize4) return NULL;
-    if (pattern5 && textRange.Size < patternSize5) return NULL;
-    if (pattern6 && textRange.Size < patternSize6) return NULL;
-    ULONG_PTR address = FindAddress(textRange.Base, pattern, textRange.Size, patternSize);
-    ULONG_PTR address2 = NULL, address3 = NULL, address4 = NULL, address5 = NULL, address6 = NULL;
-    if (pattern2) address2 = FindAddress(textRange.Base, pattern2, textRange.Size, patternSize2);
-    if (pattern3) address3 = FindAddress(textRange.Base, pattern3, textRange.Size, patternSize3);
-    if (pattern4) address4 = FindAddress(textRange.Base, pattern4, textRange.Size, patternSize4);
-    if (pattern5) address5 = FindAddress(textRange.Base, pattern5, textRange.Size, patternSize5);
-    if (pattern6) address6 = FindAddress(textRange.Base, pattern6, textRange.Size, patternSize6);
-    if (address) return (PVOID)address;
-    if (address2) return (PVOID)address2;
-    if (address3) return (PVOID)address3;
-    if (address4) return (PVOID)address4;
-    if (address5) return (PVOID)address5;
-    if (address6) return (PVOID)address6;
+    va_list args;
+    va_start(args, patternSize);
+    UCHAR* pat = pattern;
+    size_t sz = patternSize;
+    while (pat) {
+        if (textRange.Size >= sz) {
+            ULONG_PTR address = FindAddress(textRange.Base, pat, textRange.Size, (ULONG)sz);
+            if (address) {
+                va_end(args);
+                return (PVOID)address;
+            }
+        }
+        pat = va_arg(args, UCHAR*);
+        if (!pat) break;
+        sz = va_arg(args, size_t);
+    }
+    va_end(args);
     return NULL;
 }
 PVOID FindKeBugCheck2() {
@@ -355,25 +528,27 @@ PVOID FindKeBugCheck2() {
     UCHAR pattern3[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x85, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xF8, 0x4C, 0x8B, 0xAD, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xFA, 0x4C, 0x89, 0x45, 0x00, 0x33, 0xD2, 0x89, 0x4D, 0x00, 0x41, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x4D, 0x00, 0x48, 0x89, 0x44, 0x24, 0x00, 0x4D, 0x8B, 0xE1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xF6, 0xC6, 0x44, 0x24, 0x00, 0x01, 0x44, 0x88, 0xB5, 0x00, 0x00, 0x00, 0x00, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x88, 0x01, 0x00, 0x00, 0x44, 0x39, 0x35, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x00, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x00, 0x0F, 0x95, 0x44, 0x24, 0x00, 0x41, 0x8D, 0x46, 0x01, 0x4C, 0x89, 0x75, 0x00, 0x44, 0x88, 0x74, 0x24, 0x00, 0x4C, 0x89, 0x75, 0x00, 0x87, 0x05, 0x00, 0x00, 0x00, 0x00, 0x44, 0x88, 0x74, 0x24, 0x00, 0x44, 0x88, 0x74, 0x24, 0x00, 0x44, 0x88, 0x74, 0x24, 0x00, 0x4C, 0x89, 0x75, 0x00, 0x4C, 0x89, 0x74, 0x24, 0x00, 0xC6, 0x44, 0x24, 0x00, 0x01, 0x44, 0x88, 0x74, 0x24, 0x00, 0x44, 0x89, 0x75, 0x00, 0x85, 0xC0, 0x75, 0x00 };
     UCHAR pattern4[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xB8, 0xF9, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x48, 0x07, 0x00, 0x00, 0x48, 0x8B, 0x85, 0xB8, 0x06, 0x00, 0x00, 0x49, 0x8B, 0xF0, 0x4C, 0x8B, 0xAD, 0xB0, 0x06, 0x00, 0x00, 0x4C, 0x8B, 0xFA, 0x4C, 0x89, 0x45, 0xD0, 0x33, 0xD2, 0x89, 0x4D, 0x80, 0x41, 0xB8, 0x08, 0x01, 0x00, 0x00, 0x48, 0x8D, 0x4D, 0xE0, 0x48, 0x89, 0x44, 0x24, 0x70, 0x4D, 0x8B, 0xE1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xDB, 0x88, 0x9D, 0xC0, 0x05, 0x00, 0x00, 0x8B, 0xFB, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x88, 0x01, 0x00, 0x00, 0x39, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0xB0, 0x44, 0x8D, 0x73, 0x01, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x5D, 0xA8, 0x48, 0x89, 0x45, 0xB8, 0x0F, 0x95, 0x44, 0x24, 0x5D, 0x41, 0x8B, 0xC6, 0x88, 0x5C, 0x24, 0x5B, 0x87, 0x05, 0x00, 0x00, 0x00, 0x00, 0x88, 0x5C, 0x24, 0x54, 0x88, 0x5C, 0x24, 0x78, 0x88, 0x5C, 0x24, 0x7A, 0x48, 0x89, 0x5C, 0x24, 0x60, 0x48, 0x89, 0x5D, 0xC0, 0x48, 0x89, 0x5D, 0x90, 0x44, 0x88, 0x74, 0x24, 0x5A, 0x44, 0x88, 0x74, 0x24, 0x50, 0x88, 0x5C, 0x24, 0x79, 0x89, 0x5D, 0x98, 0x85, 0xC0, 0x75, 0x64 };
     UCHAR pattern5[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x85, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0xF0, 0x4C, 0x8B, 0xA5, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xEA, 0x4C, 0x89, 0x45, 0x00, 0x49, 0x8B, 0xF9, 0x48, 0x89, 0x55, 0x00, 0x41, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x89, 0x4D, 0x00, 0x33, 0xD2, 0x48, 0x8D, 0x4D, 0x00, 0x48, 0x89, 0x44, 0x24, 0x00, 0x4C, 0x89, 0x4D, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xDB, 0x88, 0x9D, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xF3, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x39, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x00, 0x44, 0x8D, 0x7B, 0x00, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x5D, 0x00, 0x48, 0x89, 0x45, 0x00, 0x0F, 0x95, 0x44, 0x24, 0x00, 0x41, 0x8B, 0xC7, 0x88, 0x5C, 0x24, 0x00, 0x87, 0x05, 0x00, 0x00, 0x00, 0x00, 0x88, 0x5C, 0x24, 0x00, 0x88, 0x5C, 0x24, 0x00, 0x48, 0x89, 0x5D, 0x00, 0x48, 0x89, 0x5D, 0x00, 0x44, 0x88, 0x7C, 0x24, 0x00, 0x44, 0x88, 0x7C, 0x24, 0x00, 0x89, 0x5D, 0x00, 0x85, 0xC0, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), NULL);
 }
 PVOID FindKiDisplayBlueScreen()
 {
-    UCHAR pattern[] = { 0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xB4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xD9, 0x49, 0x8B, 0xF8, 0x40, 0x8A, 0xEA, 0x44, 0x8B, 0xE1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74, 0x00 };
-    UCHAR pattern2[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x4C, 0x89, 0x60, 0x00, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xF1, 0x8D, 0x4A, 0x00, 0x45, 0x33, 0xFF, 0x45, 0x33, 0xC9, 0x45, 0x33, 0xC0, 0x89, 0x44, 0x24, 0x00, 0xC6, 0x44, 0x24, 0x00, 0x01, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x47, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8B, 0xC8, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x8D, 0x77, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x8D, 0x4E, 0x00, 0x45, 0x33, 0xC9, 0x44, 0x8B, 0xC6, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
-    UCHAR pattern3[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xE1, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xED, 0x33, 0xD2, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x0F, 0x57, 0xC0, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x45, 0x8D, 0x7D, 0x00, 0x45, 0x33, 0xC0, 0x8D, 0x4A, 0x00, 0x44, 0x88, 0x7C, 0x24, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x45, 0x8B, 0xC7, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8B, 0xCF, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x75, 0x00, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x45, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x41, 0x8D, 0x4D, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
-    UCHAR pattern4[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xF9, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xE4, 0x0F, 0x57, 0xC0, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC0, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x41, 0x8D, 0x74, 0x24, 0x00, 0x33, 0xD2, 0x8D, 0x4E, 0x00, 0x40, 0x88, 0x74, 0x24, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x44, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x8B, 0xCE, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x74, 0x24, 0x00, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x45, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
-    UCHAR pattern5[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xF1, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xFF, 0x0F, 0x57, 0xC0, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC0, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x41, 0x8D, 0x7F, 0x00, 0x33, 0xD2, 0x8D, 0x4F, 0x00, 0x40, 0x88, 0x7C, 0x24, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x44, 0x8B, 0xC7, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x8B, 0xCF, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x77, 0x00, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x44, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x8D, 0x4F, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
-    UCHAR pattern6[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x8B, 0xF1, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x0F, 0x57, 0xC0, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x44, 0x88, 0x6C, 0x24, 0x00, 0x8D, 0x4A, 0x00, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC0, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8B, 0xC5, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8B, 0xCD, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x45, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8D, 0x4D, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), pattern6, sizeof(pattern6));
+    UCHAR pattern[] = { 0xFF, 0xF3, 0x55, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDB, 0xE9, 0x06, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xB4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x49, 0x8B, 0xD9, 0x49, 0x8B, 0xF8, 0x40, 0x8A, 0xEA, 0x44, 0x8B, 0xE1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x41, 0xB9, 0xDF, 0x01, 0x00, 0x00, 0x41, 0xB8, 0x7F, 0x02, 0x00, 0x00, 0x33, 0xC9, 0xC7, 0x44, 0x24, 0x20, 0x04, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x0F, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xC9, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xB1, 0x01, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x41, 0xB9, 0xDB, 0x01, 0x00, 0x00, 0x41, 0xB8, 0x7F, 0x02, 0x00, 0x00, 0x33, 0xC9, 0xE8, 0x00, 0x00, 0x00, 0x00 };
+    UCHAR pattern2[] = { 0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xB4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xD9, 0x49, 0x8B, 0xF8, 0x40, 0x8A, 0xEA, 0x44, 0x8B, 0xE1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74, 0x00 };
+    UCHAR pattern3[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x4C, 0x89, 0x60, 0x00, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xF1, 0x8D, 0x4A, 0x00, 0x45, 0x33, 0xFF, 0x45, 0x33, 0xC9, 0x45, 0x33, 0xC0, 0x89, 0x44, 0x24, 0x00, 0xC6, 0x44, 0x24, 0x00, 0x01, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x47, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8B, 0xC8, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x8D, 0x77, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x8D, 0x4E, 0x00, 0x45, 0x33, 0xC9, 0x44, 0x8B, 0xC6, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
+    UCHAR pattern4[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xE1, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xED, 0x33, 0xD2, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x0F, 0x57, 0xC0, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x45, 0x8D, 0x7D, 0x00, 0x45, 0x33, 0xC0, 0x8D, 0x4A, 0x00, 0x44, 0x88, 0x7C, 0x24, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x45, 0x8B, 0xC7, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8B, 0xCF, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x75, 0x00, 0x4C, 0x89, 0x6C, 0x24, 0x00, 0x45, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x41, 0x8D, 0x4D, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
+    UCHAR pattern5[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xF9, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xE4, 0x0F, 0x57, 0xC0, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC0, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x41, 0x8D, 0x74, 0x24, 0x00, 0x33, 0xD2, 0x8D, 0x4E, 0x00, 0x40, 0x88, 0x74, 0x24, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x44, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x8B, 0xCE, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x74, 0x24, 0x00, 0x4C, 0x89, 0x64, 0x24, 0x00, 0x45, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
+    UCHAR pattern6[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x70, 0x00, 0x48, 0x89, 0x78, 0x00, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x44, 0x8B, 0xF1, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xFF, 0x0F, 0x57, 0xC0, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC0, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x41, 0x8D, 0x7F, 0x00, 0x33, 0xD2, 0x8D, 0x4F, 0x00, 0x40, 0x88, 0x7C, 0x24, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x44, 0x8B, 0xC7, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x8B, 0xCF, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x77, 0x00, 0x4C, 0x89, 0x7C, 0x24, 0x00, 0x44, 0x8B, 0xC6, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x8D, 0x4F, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x4E, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
+    UCHAR pattern7[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x8B, 0xF1, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x33, 0xD2, 0x0F, 0x57, 0xC0, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x89, 0x44, 0x24, 0x00, 0x45, 0x33, 0xC9, 0x44, 0x88, 0x6C, 0x24, 0x00, 0x8D, 0x4A, 0x00, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC0, 0x0F, 0x11, 0x44, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8B, 0xC5, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8B, 0xCD, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xC9, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x8D, 0x45, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x00, 0x41, 0x8D, 0x4D, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x75, 0x00 };
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), pattern6, sizeof(pattern6), pattern7, sizeof(pattern7), NULL);
 }
 PVOID FindKeGetBugMessageText()
 {
-    UCHAR pattern[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0xF9, 0x33, 0xDB, 0x88, 0x5C, 0x24, 0x20, 0x48, 0x39, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
-    UCHAR pattern2[] = { 0x48, 0x83, 0xEC, 0x28, 0x44, 0x8B, 0xD1, 0x45, 0x33, 0xC9, 0x44, 0x88, 0x0C, 0x24, 0x4C, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
-    UCHAR pattern3[] = { 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xDA, 0x44, 0x8B, 0xD1, 0x45, 0x33, 0xC0, 0x44, 0x88, 0x04, 0x24, 0x4C, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC9, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
-    UCHAR pattern4[] = { 0x48, 0x83, 0xEC, 0x00, 0x4C, 0x8B, 0xDA, 0x44, 0x8B, 0xD1, 0x45, 0x32, 0xC0, 0x44, 0x88, 0x04, 0x24, 0x4C, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC9, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4));
+    UCHAR pattern[] = { 0xFF, 0xF7, 0x48, 0x83, 0xEC, 0x40, 0x44, 0x8B, 0xD1, 0x45, 0x33, 0xC9, 0x44, 0x88, 0x4C, 0x24, 0x20, 0x48, 0x8B, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x3B, 0xF9 };
+    UCHAR pattern2[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0xF9, 0x33, 0xDB, 0x88, 0x5C, 0x24, 0x20, 0x48, 0x39, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
+    UCHAR pattern3[] = { 0x48, 0x83, 0xEC, 0x28, 0x44, 0x8B, 0xD1, 0x45, 0x33, 0xC9, 0x44, 0x88, 0x0C, 0x24, 0x4C, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
+    UCHAR pattern4[] = { 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xDA, 0x44, 0x8B, 0xD1, 0x45, 0x33, 0xC0, 0x44, 0x88, 0x04, 0x24, 0x4C, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC9, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
+    UCHAR pattern5[] = { 0x48, 0x83, 0xEC, 0x00, 0x4C, 0x8B, 0xDA, 0x44, 0x8B, 0xD1, 0x45, 0x32, 0xC0, 0x44, 0x88, 0x04, 0x24, 0x4C, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC9, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00 };
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), NULL);
 }
 PVOID FindBgpFwDisplayBugCheckScreen() {
     UCHAR pattern[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x44, 0x8B, 0xF9, 0x4D, 0x8B, 0xF1, 0x4D, 0x8B, 0xE8, 0x48, 0x8B, 0xEA, 0xB9, 0x00, 0x00, 0x00, 0x00, 0xA8, 0x00, 0x74, 0x00 };
@@ -381,7 +556,7 @@ PVOID FindBgpFwDisplayBugCheckScreen() {
     UCHAR pattern3[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x68, 0x00, 0x48, 0x89, 0x70, 0x00, 0x4C, 0x89, 0x40, 0x00, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x00, 0x48, 0x83, 0x60, 0x00, 0x00, 0x4D, 0x8B, 0xE1, 0x48, 0x83, 0x60, 0x00, 0x00, 0x4C, 0x8B, 0xEA, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xE9, 0xA8, 0x00, 0x74, 0x00 };
     UCHAR pattern4[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x00, 0x48, 0x89, 0x68, 0x00, 0x48, 0x89, 0x70, 0x00, 0x4C, 0x89, 0x40, 0x00, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x00, 0x48, 0xC7, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0xE1, 0x48, 0xC7, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xEA, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xE9, 0xA8, 0x00, 0x74, 0x00 };
     UCHAR pattern5[] = { 0x4C, 0x89, 0x44, 0x24, 0x00, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0xE1, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xEA, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xE9, 0xA8, 0x00, 0x74, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), NULL);
 }
 PVOID FindBgpClearScreen()
 {
@@ -389,7 +564,7 @@ PVOID FindBgpClearScreen()
     UCHAR pattern2[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x44, 0x8B, 0xF1, 0xA8, 0x01, 0x75, 0x00 };
     UCHAR pattern3[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x44, 0x8B, 0xF9, 0xA8, 0x01, 0x75, 0x00 };
     UCHAR pattern4[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x48, 0x89, 0x6C, 0x24, 0x00, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x44, 0x8B, 0xF1, 0x48, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA8, 0x00, 0x75, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), NULL);
 }
 PVOID FindBgpTxtDisplayCharacter()
 {
@@ -398,12 +573,12 @@ PVOID FindBgpTxtDisplayCharacter()
     UCHAR pattern3[] = { 0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x00, 0x44, 0x89, 0x40, 0x00, 0x66, 0x89, 0x50, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x41, 0x00, 0x45, 0x33, 0xF6, 0x4C, 0x8B, 0xE9, 0x48, 0x89, 0x45, 0x00, 0x41, 0x8B, 0xCE, 0x4C, 0x89, 0x75, 0x00, 0x41, 0x8B, 0xDE, 0x44, 0x89, 0x75, 0x00, 0x41, 0x8B, 0xC6, 0x4C, 0x89, 0x75, 0x00, 0x49, 0x8B, 0x7D, 0x00, 0x4D, 0x8D, 0x45, 0x00, 0x45, 0x8A, 0x78, 0x00, 0x45, 0x8B, 0xCE, 0x41, 0x80, 0xE7, 0x00, 0x44, 0x89, 0x75, 0x00, 0x44, 0x89, 0x75, 0x00, 0x45, 0x8B, 0xE6, 0x4C, 0x89, 0x75, 0x00, 0x41, 0x8B, 0xF6, 0x44, 0x88, 0x75, 0x00, 0x45, 0x8A, 0xF7, 0x48, 0x89, 0x4D, 0x00, 0x48, 0x89, 0x5D, 0x00, 0x89, 0x45, 0x00, 0x66, 0x83, 0xFA, 0x00, 0x0F, 0x82, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern4[] = { 0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x00, 0x44, 0x89, 0x40, 0x00, 0x66, 0x89, 0x50, 0x00, 0x48, 0x89, 0x48, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xC1, 0x48, 0xC7, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x49, 0x00, 0x45, 0x33, 0xC0, 0x33, 0xDB, 0x48, 0x89, 0x4D, 0x00, 0x33, 0xC9, 0x44, 0x89, 0x45, 0x00, 0x4C, 0x8B, 0x70, 0x00, 0x4C, 0x8D, 0x68, 0x00, 0x45, 0x8A, 0x7D, 0x00, 0x45, 0x33, 0xE4, 0x41, 0x80, 0xE7, 0x01, 0x48, 0x89, 0x4D, 0x00, 0x33, 0xC0, 0x48, 0x89, 0x4D, 0x00, 0x33, 0xF6, 0x89, 0x4D, 0x00, 0x89, 0x4D, 0x00, 0x41, 0x8A, 0xFF, 0x48, 0x89, 0x5D, 0x00, 0x4C, 0x89, 0x65, 0x00, 0x88, 0x4D, 0x00, 0x89, 0x45, 0x00, 0x66, 0x83, 0xFA, 0x00, 0x0F, 0x82, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern5[] = { 0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x00, 0x44, 0x89, 0x40, 0x00, 0x66, 0x89, 0x50, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xF9, 0x48, 0xC7, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0xC9, 0x45, 0x33, 0xC0, 0x33, 0xFF, 0x48, 0x89, 0x4D, 0x00, 0x45, 0x33, 0xE4, 0x44, 0x89, 0x45, 0x00, 0x41, 0x8B, 0x5F, 0x00, 0x45, 0x32, 0xED, 0x4D, 0x8B, 0x77, 0x00, 0x33, 0xC0, 0x83, 0xE3, 0x01, 0x48, 0x89, 0x4D, 0x00, 0x33, 0xF6, 0x89, 0x4D, 0x00, 0x89, 0x4D, 0x00, 0x48, 0x89, 0x7D, 0x00, 0x4C, 0x89, 0x65, 0x00, 0x44, 0x88, 0x6D, 0x00, 0x89, 0x45, 0x00, 0x66, 0x83, 0xFA, 0x00, 0x0F, 0x82, 0x00, 0x00, 0x00, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), NULL);
 }
 PVOID FindBgpFwAcquireLock() {
     UCHAR pattern[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x23, 0xC1, 0x3B, 0xC1, 0x74, 0x00 };
     UCHAR pattern2[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x23, 0xC1, 0x3B, 0xC1, 0x74, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), NULL);
 }
 PVOID FindBcpDisplayCriticalString() {
     UCHAR pattern[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x00, 0x8B, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x35, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xE9, 0x44, 0x8B, 0xC2, 0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x63, 0xC1, 0x45, 0x32, 0xE4, 0x44, 0x89, 0x65, 0x00, 0x48, 0x6B, 0xC0, 0x00, 0x48, 0x03, 0xC1, 0x48, 0x89, 0x45, 0x00, 0x8B, 0x48, 0x00, 0x44, 0x8B, 0x78, 0x00, 0x03, 0x48, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x50, 0x00, 0x89, 0x4D, 0x00, 0x44, 0x03, 0xF9, 0x44, 0x89, 0x42, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x72, 0x00, 0x44, 0x89, 0x40, 0x00, 0x4C, 0x8D, 0x45, 0x00, 0x49, 0x8B, 0xD5, 0x49, 0x8B, 0xCE, 0x4C, 0x89, 0x75, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xD2, 0x44, 0x8B, 0xC8, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x85, 0xC9, 0x78, 0x00 };
@@ -411,20 +586,24 @@ PVOID FindBcpDisplayCriticalString() {
     UCHAR pattern3[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x00, 0x45, 0x33, 0xFF, 0x49, 0x63, 0xC1, 0x4C, 0x8D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x44, 0x89, 0x7D, 0x00, 0x44, 0x8B, 0xC2, 0x44, 0x89, 0x7D, 0x00, 0x48, 0x8B, 0x15, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xD1, 0x44, 0x89, 0x7D, 0x00, 0x4C, 0x8D, 0x0C, 0xC0, 0x4C, 0x89, 0x4D, 0x00, 0x4B, 0x8D, 0x04, 0xCB, 0x4B, 0x8D, 0x0C, 0xCB, 0x48, 0x85, 0xD2, 0x74, 0x00 };
     UCHAR pattern4[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x00, 0x45, 0x33, 0xFF, 0x49, 0x63, 0xC1, 0x4C, 0x6B, 0xC8, 0x00, 0x4C, 0x8D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x44, 0x89, 0x7D, 0x00, 0x44, 0x8B, 0xC2, 0x44, 0x89, 0x7D, 0x00, 0x48, 0x8B, 0x15, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xD1, 0x44, 0x89, 0x7D, 0x00, 0x4C, 0x89, 0x4D, 0x00, 0x4B, 0x8D, 0x04, 0x19, 0x4B, 0x8D, 0x0C, 0x19, 0x48, 0x85, 0xD2, 0x74, 0x00 };
     UCHAR pattern5[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x00, 0x45, 0x33, 0xC0, 0x49, 0x63, 0xC1, 0x4C, 0x6B, 0xF8, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xE9, 0x44, 0x89, 0x45, 0x00, 0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x44, 0x89, 0x45, 0x00, 0x44, 0x89, 0x45, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), NULL);
 }
 PVOID FindBcpDisplayCriticalStringCentered() {
     UCHAR pattern[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xDB, 0x49, 0x63, 0xC1, 0x4C, 0x6B, 0xF8, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x44, 0x89, 0x5D, 0x00, 0x4C, 0x8B, 0xD1, 0x44, 0x89, 0x5D, 0x00, 0x44, 0x89, 0x5D, 0x00, 0x41, 0x8B, 0x4C, 0x3F, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00 };
     UCHAR pattern2[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x00, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x33, 0xF6, 0x49, 0x63, 0xC1, 0x4C, 0x6B, 0xF8, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, 0x89, 0x75, 0x00, 0x4C, 0x8B, 0xE1, 0x89, 0x75, 0x00, 0x89, 0x75, 0x00, 0x43, 0x8B, 0x4C, 0x17, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00 };
     UCHAR pattern3[] = { 0x44, 0x89, 0x44, 0x24, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x00, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x00, 0x49, 0x63, 0xC1, 0x4C, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x6B, 0xF8, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xD1, 0x33, 0xC9, 0x89, 0x4D, 0x00, 0x89, 0x4D, 0x00, 0x89, 0x4D, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), NULL);
+}
+PVOID FindVidDisplayString() {
+    UCHAR pattern[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8A, 0x01, 0x48, 0x8B, 0xD9, 0x84, 0xC0, 0x0F, 0x84 };
+    return FindFunction(pattern, sizeof(pattern), NULL);
 }
 PVOID FindBgpGxDrawRectangle() {
     UCHAR pattern[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x57, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x33, 0xDB, 0x48, 0x8B, 0xFA, 0x4C, 0x8B, 0xD1, 0x48, 0x89, 0x5C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x39, 0x42, 0x00, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern2[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xEA, 0x48, 0x8B, 0xD9, 0x33, 0xD2, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xFF, 0x48, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xF6, 0x39, 0x43, 0x00, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern3[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xEA, 0x48, 0x8B, 0xF9, 0x33, 0xD2, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xDB, 0x48, 0x89, 0x5C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xF6, 0x39, 0x47, 0x00, 0x74, 0x00 };
     UCHAR pattern4[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xEA, 0x48, 0x8B, 0xD9, 0x33, 0xD2, 0x48, 0x8D, 0x4C, 0x24, 0x00, 0x44, 0x8D, 0x42, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xFF, 0x48, 0x89, 0x7C, 0x24, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x33, 0xF6, 0x39, 0x43, 0x00, 0x75, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), NULL);
 }
 PVOID FindKiSendFreeze() {
     UCHAR pattern[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x48, 0x89, 0x6C, 0x24, 0x00, 0x48, 0x89, 0x74, 0x24, 0x00, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x00, 0x4C, 0x8B, 0x51, 0x00, 0x33, 0xFF, 0x8A, 0xDA, 0x4C, 0x8B, 0xC1, 0x4C, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00, 0x41, 0x83, 0xCF, 0x00, 0x8D, 0x77, 0x00, 0x8D, 0x6F, 0x00, 0x44, 0x8B, 0xDF, 0x44, 0x0F, 0xB7, 0xCF };
@@ -432,17 +611,17 @@ PVOID FindKiSendFreeze() {
     UCHAR pattern3[] = { 0x48, 0x89, 0x5C, 0x24, 0x00, 0x48, 0x89, 0x74, 0x24, 0x00, 0x48, 0x89, 0x7C, 0x24, 0x00, 0x55, 0x41, 0x54, 0x41, 0x56, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x00, 0x45, 0x33, 0xF6, 0x40, 0x8A, 0xF2, 0x48, 0x8B, 0xD9, 0x44, 0x89, 0x75, 0x00, 0x66, 0x44, 0x89, 0x75, 0x00, 0x44, 0x89, 0x75, 0x00, 0x41, 0x8D, 0x46, 0x00, 0xF0, 0x0F, 0xC1, 0x05, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xC0, 0x83, 0xF8, 0x00, 0x0F, 0x8F, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern4[] = { 0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08, 0x49, 0x89, 0x6B, 0x10, 0x56, 0x57, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x33, 0xED, 0x40, 0x8A, 0xF2, 0x48, 0x8B, 0xD9 };
     UCHAR pattern5[] = { 0x4C, 0x8B, 0xDC, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x00, 0x33, 0xC0, 0xC7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x89, 0x44, 0x24, 0x00, 0x40, 0x8A, 0xF2, 0x41, 0x89, 0x43, 0x00, 0x48, 0x8B, 0xD9, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x05, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xC0, 0x83, 0xF8, 0x00, 0x0F, 0x8F, 0x00, 0x00, 0x00, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), pattern4, sizeof(pattern4), pattern5, sizeof(pattern5), NULL);
 }
 PVOID FindKiSetDebuggerOwner() {
     UCHAR pattern[] = { 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x75, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x01, 0x74, 0x00, 0x48, 0xB8, 0xC6, 0x03, 0x00, 0x00, 0x80, 0xF7, 0xFF, 0xFF, 0x8A, 0x00, 0x84, 0xC0, 0x75, 0x00 };
-    return FindFunction(pattern, sizeof(pattern));
+    return FindFunction(pattern, sizeof(pattern), NULL);
 }
 PVOID FindBcpDisplayErrorInformationModernized() {
     UCHAR pattern[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC0, 0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x30, 0x4C, 0x8B, 0xB5, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x33, 0xFF, 0x4C, 0x63, 0xF9, 0x0F, 0x57, 0xC0, 0x4C, 0x89, 0x75, 0x88, 0x0F, 0x11, 0x44, 0x24, 0x40, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x44, 0x8B, 0xEA, 0xF2, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x44, 0x24, 0x20, 0x49, 0x8B, 0xF1, 0x0F, 0x57, 0xC0, 0x48, 0x89, 0x7C, 0x24, 0x5C, 0x0F, 0x11, 0x44, 0x24, 0x30, 0x4D, 0x8B, 0xE0, 0x89, 0x7C, 0x24, 0x6C, 0x49, 0x6B, 0xDF, 0x54, 0x89, 0x7C, 0x24, 0x7C, 0x48, 0x03, 0xD8, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x89, 0x44, 0x24, 0x50, 0x89, 0x44, 0x24, 0x28, 0x8D, 0x47, 0x12, 0x66, 0x89, 0x44, 0x24, 0x7A, 0x48, 0x8D, 0x45, 0x90, 0x48, 0x89, 0x45, 0x80, 0xB8, 0x00, 0x04, 0x00, 0x00, 0x66, 0x89, 0x44, 0x24, 0x32, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24, 0x38, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern2[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC0, 0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x30, 0x4C, 0x8B, 0xB5, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x33, 0xFF, 0x4C, 0x63, 0xF9, 0x0F, 0x57, 0xC0, 0x4C, 0x89, 0x75, 0x88, 0x0F, 0x11, 0x44, 0x24, 0x48, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x44, 0x8B, 0xEA, 0xF2, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x44, 0x24, 0x20, 0x49, 0x8B, 0xF1, 0x0F, 0x57, 0xC0, 0x48, 0x89, 0x7C, 0x24, 0x5C, 0x0F, 0x11, 0x44, 0x24, 0x30, 0x4D, 0x8B, 0xE0, 0x89, 0x7C, 0x24, 0x6C, 0x49, 0x6B, 0xDF, 0x54, 0x89, 0x7C, 0x24, 0x7C, 0x48, 0x03, 0xD8, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x89, 0x44, 0x24, 0x40, 0x89, 0x44, 0x24, 0x28, 0x8D, 0x47, 0x12, 0x66, 0x89, 0x44, 0x24, 0x7A, 0x48, 0x8D, 0x45, 0x90, 0x48, 0x89, 0x45, 0x80, 0xB8, 0x00, 0x04, 0x00, 0x00, 0x66, 0x89, 0x44, 0x24, 0x32, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24, 0x38, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00 };
     UCHAR pattern3[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC8, 0x48, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x20, 0x44, 0x8B, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x45, 0x88, 0x4C, 0x8B, 0xAD, 0xA0, 0x00, 0x00, 0x00, 0x0F, 0x57, 0xC0, 0x33, 0xDB, 0x48, 0x89, 0x44, 0x24, 0x78, 0x0F, 0x11, 0x44, 0x24, 0x40, 0xB8, 0x00, 0x04, 0x00, 0x00, 0x44, 0x8B, 0xFA, 0xF2, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x44, 0x24, 0x20, 0x8D, 0x7B, 0x12, 0x0F, 0x57, 0xC0, 0x4C, 0x63, 0xF1, 0x0F, 0x11, 0x44, 0x24, 0x30, 0x66, 0x89, 0x44, 0x24, 0x32, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xF1, 0x48, 0x89, 0x44, 0x24, 0x38, 0x4C, 0x89, 0x45, 0x80, 0x48, 0x89, 0x5C, 0x24, 0x54, 0x89, 0x5C, 0x24, 0x64, 0x44, 0x89, 0x64, 0x24, 0x28, 0x89, 0x5C, 0x24, 0x74, 0x66, 0x89, 0x7C, 0x24, 0x72, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00 };
-    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3));
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), NULL);
 }
 PVOID FindFeatureEnabledBsodRejuvenation() {
     PVOID CmpInstructionAddress = FindKiDisplayBlueScreen();
@@ -706,7 +885,7 @@ PVOID FindKiBugCheckDriver() {
     PVOID InstructionAddress = FindKiDisplayBlueScreen();
     if (InstructionAddress == NULL) return NULL;
     ULONG Offset = 0;
-    if (winver == WIN_7) Offset = 0xC6;
+    if (winver == WIN_VISTA || winver == WIN_7) Offset = 0xC6;
     else if (winver == WIN_8) Offset = 0x96;
     else if (winver == WIN_10) Offset = 0xE3;
     else if (winver >= WIN_11_24H2 && winver <= WIN_11_25H2) Offset = 0xC0;
@@ -759,41 +938,83 @@ PVOID FindKiBugCheckDriver() {
     ULONG_PTR targetAddress = rip + instructionLength + disp32;
     return (PVOID)targetAddress;
 }
-ULONG_PTR Freeze(ULONG_PTR) {
-    if (Paused) return 0;
-    UCHAR freeze[] = { 0xFA, 0xEB, 0xFE, 0xEB, 0xFB };
-    PVOID execMem = ExAllocatePool(NonPagedPoolExecute, 5);
+PVOID Findcurr_xy(BOOLEAN x) {
+    if (winver != WIN_VISTA && winver != WIN_7) return NULL;
+    PVOID InstructionAddress = FindVidDisplayString();
+    if (InstructionAddress == NULL) return NULL;
+    ULONG Offset = x ? 0x5B : 0x17;
+    InstructionAddress = (PVOID)((ULONG_PTR)InstructionAddress + Offset);
+    PUCHAR code = (PUCHAR)InstructionAddress;
+    ULONG_PTR rip = (ULONG_PTR)InstructionAddress;
+    UCHAR first = 0;
+    __try { first = code[0]; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+    SIZE_T prefix = 0;
+    UCHAR rex = 0;
+    if (first >= 0x40 && first <= 0x4F) { rex = first; prefix = 1; }
+    UCHAR opcode = 0;
+    UCHAR modrm = 0;
+    __try { opcode = code[prefix]; modrm = code[prefix + 1]; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+    if (opcode != 0x8B) return NULL;
+    UCHAR mod = (modrm >> 6) & 0x3;
+    UCHAR reg = (modrm >> 3) & 0x7;
+    UCHAR rm = modrm & 0x7;
+    UCHAR rexR = (rex >> 2) & 1;
+    UCHAR actualReg = (rexR << 3) | reg;
+    if (mod != 0 || rm != 5) return NULL;
+    if (x) { if (actualReg != 2) return NULL; }
+    else { if (actualReg != 1) return NULL; }
+    LONG disp32 = 0;
+    __try { disp32 = *(PLONG)(code + prefix + 2); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+    SIZE_T instructionLength = prefix + 6;
+    ULONG_PTR targetAddress = rip + instructionLength + disp32;
+    return (PVOID)targetAddress;
+}
+ULONG_PTR Freeze(ULONG_PTR IRQL) {
+    if (Paused || Froze) return 0;
+    __writecr8(IRQL);
+    UCHAR freeze[] = { 0xFA, 0xEB, 0xFE };
+#if NTDDI_VERSION >= 0x06010000
+    PVOID execMem = ExAllocatePool(NonPagedPoolExecute, 3);
+#else
+    PVOID execMem = ExAllocatePool(NonPagedPool, 3);
+#endif
     RtlCopyMemory(execMem, freeze, 5);
     ((void(*)())execMem)();
     return 0;
 }
-ULONG_PTR Disable(ULONG_PTR) {
-    if (Paused) return 0;
+ULONG_PTR Disable(ULONG_PTR IRQL) {
+    if (Paused || Disabled) return 0;
+#if NTDDI_VERSION > 0x06010000
     _disable();
-    __writecr8(HIGH_LEVEL);
-    UCHAR hlt[] = { 0xFA, 0xF4, 0xEB, 0xFA, 0xC3 };
-    WriteMemory(KeBugCheckEx, hlt, 7);
+#else
+    UCHAR cli[] = { 0xFA, 0xC3 };
+    PVOID execMem = ExAllocatePool(NonPagedPool, 2);
+    RtlCopyMemory(execMem, cli, 2);
+    ((void(*)())execMem)();
+#endif
+    __writecr8(IRQL);
+    UCHAR hlt[] = { 0xFA, 0xF4, 0xEB, 0xFC, 0xC3 };
+    WriteMemory(KeBugCheckEx, hlt, 5);
     return 0;
 }
 VOID PauseCPU() {
     if (Paused) return;
-    _disable();
-    __writecr8(HIGH_LEVEL);
+#if NTDDI_VERSION >= 0x06010000
     ((VOID(*)(LONGLONG))FindKiSetDebuggerOwner())((LONGLONG)KeGetPcr()->CurrentPrcb);
     UCHAR affinity[sizeof(KAFFINITY_EX) + 8];
     RtlZeroMemory(affinity, sizeof(KAFFINITY_EX));
     PVOID KeActiveProcessors = FindKeActiveProcessors();
     KeCopyAffinityEx(affinity, (USHORT*)KeActiveProcessors);
     KeRemoveProcessorAffinityEx(affinity, KeGetCurrentProcessorNumberEx(NULL));
-    KeIpiGenericCall(Disable, 0);
+    KeIpiGenericCall(Disable, HIGH_LEVEL);
     ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
     KeStallExecutionProcessor(1000000);
     InbvAcquireDisplayOwnership();
     Paused = TRUE;
-}
-PVOID AllocateExecutableMemory(SIZE_T Size) {
-    PVOID buffer = ExAllocatePoolWithTag(NonPagedPoolExecute, Size, 'pmrT');
-    return buffer;
+#endif
 }
 VOID UninstallKeGetBugMessageTextHook()
 {
@@ -839,13 +1060,21 @@ NTSTATUS InstallKeGetBugMessageTextHook(PVOID TargetFunction, PWCHAR NewString, 
     if (!NT_SUCCESS(status)) return status;
     SIZE_T strBytes = CharCount * sizeof(WCHAR);
     SIZE_T alignedBytes = (strBytes + 7) & ~7ull;
+#if NTDDI_VERSION >= 0x06010000
     PWCHAR strBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, alignedBytes, 'grtS');
+#else
+    PWCHAR strBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, alignedBytes, 'grtS');
+#endif
     if (!strBuf) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(strBuf, alignedBytes);
     RtlCopyMemory(strBuf, NewString, strBytes);
     const SIZE_T fixedSize = isWin11_27H2 ? 52 : 54;
     SIZE_T trampSize = fixedSize + alignedBytes;
+#if NTDDI_VERSION >= 0x06010000
     PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, trampSize, 'pmrT');
+#else
+    PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, trampSize, 'pmrT');
+#endif
     if (!tramp) {
         LogPrintf(77, 0, "ExAllocatePoolWithTag_1 (in InstallKeGetBugMessageTextHook) Failed!\n");
         ExFreePoolWithTag(strBuf, 'grtS');
@@ -1003,7 +1232,11 @@ NTSTATUS InstallBgpClearScreenHook(PVOID BgpClearScreenAddr, ULONG64 color)
     if (!BgpClearScreenAddr) return STATUS_INVALID_PARAMETER;
     if (g_BgpClearScreenHookInfo.Installed) { UninstallBgpClearScreenHook(); if (g_BgpClearScreenHookInfo.Installed) return STATUS_UNSUCCESSFUL; return InstallBgpClearScreenHook(BgpClearScreenAddr, color); }
     ULONG patchSize = winver > WIN_11_26H1 ? 18u : 15u;
+#if NTDDI_VERSION >= 0x06010000
     PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, 64u, 'pCgB');
+#else
+    PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, 64u, 'pCgB');
+#endif
     if (!tramp) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(tramp, 64u);
     PUCHAR origCopy = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, patchSize, 'OgnC');
@@ -1085,7 +1318,11 @@ NTSTATUS InstallBgpTxtDisplayCharacterHook(PVOID BgpTxtDisplayCharacterAddr, ULO
         patchSize = 19;
         originalInstrSize = 19;
     }
+#if NTDDI_VERSION >= 0x06010000
     tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, 64u, 'cDgB');
+#else
+    tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, 64u, 'cDgB');
+#endif
     if (!tramp) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(tramp, 64u);
     PUCHAR origCopy = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, patchSize, 'OgnT');
@@ -1337,11 +1574,15 @@ NTSTATUS InstallBcpDisplayCriticalStringHook(PVOID BcpDisplayCriticalStringAddr,
     AllocationSize = TableOffset + (SIZE_T)BufferCount * sizeof(NTUNICODE_STRING) + totalStringBytes;
     SpaceOffset = (AllocationSize + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     AllocationSize = SpaceOffset + sizeof(NTUNICODE_STRING) + sizeof(WCHAR);
+#if NTDDI_VERSION >= 0x06010000
     Block = (PUCHAR)ExAllocatePool(NonPagedPoolExecute, AllocationSize);
+#else
+    Block = (PUCHAR)ExAllocatePool(NonPagedPool, AllocationSize);
+#endif
     if (!Block) return STATUS_INSUFFICIENT_RESOURCES;
     origCopy = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, PatchSize, 'OgnB');
     if (!origCopy) {
-        LogPrintf(77, 0, "ExAllocatePoolWithTag (in InstallBcpDisplayCriticalStringHook) Failed!\n");
+        LogPrintf(77, 0, "ExAllocatePoolWithTag_1 (in InstallBcpDisplayCriticalStringHook) Failed!\n");
         ExFreePool(Block);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1433,6 +1674,7 @@ NTSTATUS InstallBcpDisplayCriticalStringHook(PVOID BcpDisplayCriticalStringAddr,
         SlotDisp = HashCount * sizeof(ULONG64);
         FixedCache = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, sizeof(ULONG64) + (SIZE_T)HashCount * (sizeof(ULONG64) + sizeof(ULONG)), 'cTxB');
         if (!FixedCache) {
+            LogPrintf(77, 0, "ExAllocatePoolWithTag_2 (in InstallBcpDisplayCriticalStringHook) Failed!\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto Failure;
         }
@@ -1781,6 +2023,481 @@ Failure:
     ExFreePool(Block);
     return Status;
 }
+VOID UninstallVidDisplayStringHook() {
+    HOOK_INFO* Info = &g_VidDisplayStringHookInfo;
+    if (!Info->Installed) return;
+    if (Info->TargetAddress && Info->OriginalCode && Info->PatchSize) {
+        WriteMemory(Info->TargetAddress, Info->OriginalCode, Info->PatchSize);
+        KeMemoryBarrier();
+    }
+    if (Info->Trampoline) ExFreePoolWithTag(Info->Trampoline, '7diV');
+    if (Info->OriginalCode) ExFreePoolWithTag(Info->OriginalCode, '7diV');
+    RtlZeroMemory(Info, sizeof(*Info));
+}
+NTSTATUS InstallVidDisplayStringHook(PVOID VidDisplayStringAddr, ULONG Mode, PCHAR Buffer, PCHAR* Buffers) {
+    NTSTATUS Status;
+    ULONG FillMode;
+    ULONG SkipAfter;
+    ULONG SkipCount;
+    ULONG BufferCount;
+    ULONG StringCount;
+    ULONG HashCount;
+    ULONG Index;
+    ULONG Value;
+    SIZE_T Length;
+    SIZE_T TotalStringBytes;
+    SIZE_T StateOffset;
+    SIZE_T TableOffset;
+    SIZE_T HashOffset;
+    SIZE_T StringOffset;
+    SIZE_T AllocationSize;
+    PCHAR Metadata;
+    PCHAR CurrentBuffer;
+    PUCHAR Block;
+    PUCHAR State;
+    PUCHAR CounterPtr;
+    PUCHAR EmptyPtr;
+    PUCHAR SpacePtr;
+    PUCHAR StringData;
+    PUCHAR HashTable;
+    PCHAR* StringTable;
+    PUCHAR Cursor;
+    PUCHAR End;
+    PUCHAR OriginalCode;
+    PUCHAR FixupAddr[64];
+    ULONG FixupLabel[64];
+    ULONG FixupCount;
+    PUCHAR Labels[15];
+    BOOLEAN Failed;
+    BOOLEAN SkipBlank;
+    ULONG64 Value64;
+    LONG_PTR Offset;
+    LONG Relative;
+    UCHAR Expected[15] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8A, 0x01, 0x48, 0x8B, 0xD9 };
+    UCHAR PatchBytes[15];
+    HOOK_INFO* Info;
+    Info = &g_VidDisplayStringHookInfo;
+    Status = STATUS_SUCCESS;
+    FillMode = 0;
+    SkipBlank = FALSE;
+    SkipAfter = 0;
+    SkipCount = 0;
+    BufferCount = 1;
+    StringCount = 0;
+    HashCount = 0;
+    TotalStringBytes = 0;
+    Block = NULL;
+    OriginalCode = NULL;
+    HashTable = NULL;
+    if (Mode > 4 || !VidDisplayStringAddr || !Buffer) return STATUS_INVALID_PARAMETER;
+    if (Info->Installed) { UninstallVidDisplayStringHook(); return InstallVidDisplayStringHook(VidDisplayStringAddr, Mode, Buffer, Buffers); }
+    switch (Mode) {
+    case 0: FillMode = 0; break;
+    case 1: FillMode = 2; break;
+    case 2: FillMode = 4; break;
+    case 3: FillMode = 6; break;
+    case 4: FillMode = 7; SkipBlank = TRUE; break;
+    default: return STATUS_INVALID_PARAMETER;
+    }
+    if (Buffer[0] == 0x1F && Buffer[1] == 'C' && Buffer[2] == 'T' && Buffer[3] == ':') {
+        if (!Buffers || !Buffers[0]) return STATUS_INVALID_PARAMETER;
+        Metadata = Buffer + 4;
+        if (*Metadata < '0' || *Metadata > '9') return STATUS_INVALID_PARAMETER;
+        SkipAfter = 0;
+        while (*Metadata >= '0' && *Metadata <= '9') {
+            SkipAfter = SkipAfter * 10 + (ULONG)(*Metadata - '0');
+            if (SkipAfter > 1024) return STATUS_INVALID_PARAMETER;
+            ++Metadata;
+        }
+        if (*Metadata != ':') return STATUS_INVALID_PARAMETER;
+        ++Metadata;
+        if (*Metadata < '0' || *Metadata > '9') return STATUS_INVALID_PARAMETER;
+        SkipCount = 0;
+        while (*Metadata >= '0' && *Metadata <= '9') {
+            SkipCount = SkipCount * 10 + (ULONG)(*Metadata - '0');
+            if (SkipCount > 1024) return STATUS_INVALID_PARAMETER;
+            ++Metadata;
+        }
+        if (*Metadata || !SkipAfter || !SkipCount) return STATUS_INVALID_PARAMETER;
+        Buffer = Buffers[0];
+        ++Buffers;
+    }
+    for (Index = 0; Buffers && Buffers[Index]; ++Index) {
+        if (BufferCount == 1024) return STATUS_BUFFER_OVERFLOW;
+        ++BufferCount;
+    }
+    for (Index = 0; Index < BufferCount; ++Index) {
+        CurrentBuffer = (Index == 0) ? Buffer : Buffers[Index - 1];
+        Length = 0;
+        while (Length <= 32767 && CurrentBuffer[Length]) {
+            if ((UCHAR)CurrentBuffer[Length] > 0x7F) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            ++Length;
+        }
+        if (Length > 32767) return STATUS_NAME_TOO_LONG;
+        TotalStringBytes += Length + 1;
+    }
+    StringCount = BufferCount;
+    if (FillMode == 6 || FillMode == 7) {
+        HashCount = 64;
+        while (HashCount < StringCount * 2) HashCount <<= 1;
+    }
+    StateOffset = ((SIZE_T)1024 + 7) & ~((SIZE_T)7);
+    TableOffset = ((StateOffset + 24) + 7) & ~((SIZE_T)7);
+    HashOffset = ((TableOffset + (SIZE_T)StringCount * sizeof(PCHAR)) + 7) & ~((SIZE_T)7);
+    StringOffset = ((HashOffset + (SIZE_T)HashCount * 16) + 7) & ~((SIZE_T)7);
+    AllocationSize = StringOffset + TotalStringBytes;
+    Block = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, AllocationSize, '7diV');
+    if (!Block) { LogPrintf(77, 0, "ExAllocatePoolWithTag_1 (in InstallVidDisplayStringHook) Failed!\n"); return STATUS_INSUFFICIENT_RESOURCES; }
+    RtlZeroMemory(Block, AllocationSize);
+    State = Block + StateOffset;
+    CounterPtr = State;
+    EmptyPtr = State + 16;
+    SpacePtr = State + 17;
+    EmptyPtr[0] = 0;
+    SpacePtr[0] = ' ';
+    StringTable = (PCHAR*)(Block + TableOffset);
+    if (HashCount) HashTable = Block + HashOffset;
+    StringData = (PUCHAR)(Block + StringOffset);
+    for (Index = 0; Index < BufferCount; ++Index) {
+        CurrentBuffer = (Index == 0) ? Buffer : Buffers[Index - 1];
+        Length = 0;
+        while (CurrentBuffer[Length]) ++Length;
+        if (Length + 1 > (SIZE_T)((PUCHAR)(Block + AllocationSize) - StringData)) {
+            Status = STATUS_BUFFER_OVERFLOW;
+            goto Failure;
+        }
+        RtlCopyMemory(StringData, CurrentBuffer, Length + 1);
+        StringTable[Index] = (PCHAR)StringData;
+        StringData += Length + 1;
+    }
+    if (RtlCompareMemory(VidDisplayStringAddr, Expected, 15) != 15) {
+        Status = STATUS_NOT_SUPPORTED;
+        goto Failure;
+    }
+    Cursor = Block;
+    End = Block + 1024;
+    RtlZeroMemory(Labels, sizeof(Labels));
+    FixupCount = 0;
+    Failed = FALSE;
+    RtlCopyMemory(Cursor, "\x48\x85\xC9", 3); Cursor += 3;
+    Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+    FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 1; ++FixupCount;
+    RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+    RtlCopyMemory(Cursor, "\x80\x39\x00", 3); Cursor += 3;
+    Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+    FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+    RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+    RtlCopyMemory(Cursor, "\x49\xBB", 2); Cursor += 2;
+    Value64 = (ULONG64)(ULONG_PTR)CounterPtr;
+    RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+    RtlCopyMemory(Cursor, "\xB8", 1); Cursor += 1;
+    Value = 1;
+    RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+    RtlCopyMemory(Cursor, "\xF0\x49\x0F\xC1\x03", 5); Cursor += 5;
+    if (FillMode == 6 || FillMode == 7) {
+        if (SkipCount) {
+            RtlCopyMemory(Cursor, "\x48\x3D", 2); Cursor += 2;
+            Value = SkipAfter;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            Cursor[0] = 0x0F; Cursor[1] = 0x82; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 5; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+
+            RtlCopyMemory(Cursor, "\x48\x3D", 2); Cursor += 2;
+            Value = SkipAfter + SkipCount;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            Cursor[0] = 0x0F; Cursor[1] = 0x82; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 2; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        }
+        Labels[5] = Cursor;
+        RtlCopyMemory(Cursor, "\x49\xB8", 2); Cursor += 2;
+        Value64 = 0xCBF29CE484222325ULL;
+        RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+        RtlCopyMemory(Cursor, "\x49\xBA", 2); Cursor += 2;
+        Value64 = 0x100000001B3ULL;
+        RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+        RtlCopyMemory(Cursor, "\x45\x31\xC9", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x31\xD2", 2); Cursor += 2;
+        Labels[6] = Cursor;
+        RtlCopyMemory(Cursor, "\x42\x0F\xB6\x04\x09", 5); Cursor += 5;
+        RtlCopyMemory(Cursor, "\x84\xC0", 2); Cursor += 2;
+        Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 8; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x41\x81\xF9", 3); Cursor += 3;
+        Value = 1024;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        Cursor[0] = 0x0F; Cursor[1] = 0x83; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        if (SkipBlank) {
+            RtlCopyMemory(Cursor, "\x3C\x20", 2); Cursor += 2;
+            Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 7; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            RtlCopyMemory(Cursor, "\x3C\x09", 2); Cursor += 2;
+            Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 7; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            RtlCopyMemory(Cursor, "\x3C\x0A", 2); Cursor += 2;
+            Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 7; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            RtlCopyMemory(Cursor, "\x3C\x0D", 2); Cursor += 2;
+            Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 7; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            RtlCopyMemory(Cursor, "\xBA", 1); Cursor += 1;
+            Value = 1;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        }
+        Labels[7] = Cursor;
+        RtlCopyMemory(Cursor, "\x49\x31\xC0", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x4D\x0F\xAF\xC2", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x41\xFF\xC1", 3); Cursor += 3;
+        Cursor[0] = 0xE9; Cursor += 1;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 6; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Labels[8] = Cursor;
+        if (SkipBlank) {
+            RtlCopyMemory(Cursor, "\x85\xD2", 2); Cursor += 2;
+            Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        }
+        RtlCopyMemory(Cursor, "\x49\x0F\xBA\xE8\x3F", 5); Cursor += 5;
+        RtlCopyMemory(Cursor, "\x45\x89\xC1", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x41\x81\xE1", 3); Cursor += 3;
+        Value = HashCount - 1;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x41\xBA", 2); Cursor += 2;
+        Value = HashCount;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x49\xBB", 2); Cursor += 2;
+        Value64 = (ULONG64)(ULONG_PTR)HashTable;
+        RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+        Labels[9] = Cursor;
+        RtlCopyMemory(Cursor, "\x44\x89\xCA", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x48\xC1\xE2\x04", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x4C\x01\xDA", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x48\x8B\x02", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x48\x85\xC0", 3); Cursor += 3;
+        Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 11; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x4C\x39\xC0", 3); Cursor += 3;
+        Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 13; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Labels[10] = Cursor;
+        RtlCopyMemory(Cursor, "\x41\xFF\xC1", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x41\x81\xE1", 3); Cursor += 3;
+        Value = HashCount - 1;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x41\xFF\xCA", 3); Cursor += 3;
+        Cursor[0] = 0x0F; Cursor[1] = 0x85; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 9; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Cursor[0] = 0xE9; Cursor += 1;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Labels[11] = Cursor;
+        RtlCopyMemory(Cursor, "\x31\xC0", 2); Cursor += 2;
+        RtlCopyMemory(Cursor, "\xF0\x4C\x0F\xB1\x02", 5); Cursor += 5;
+        Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 12; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x4C\x39\xC0", 3); Cursor += 3;
+        Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 13; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Cursor[0] = 0xE9; Cursor += 1;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 10; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Labels[12] = Cursor;
+        RtlCopyMemory(Cursor, "\x49\xBB", 2); Cursor += 2;
+        Value64 = (ULONG64)(ULONG_PTR)(State + 8);
+        RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+        RtlCopyMemory(Cursor, "\xB8", 1); Cursor += 1;
+        Value = 1;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\xF0\x41\x0F\xC1\x03", 5); Cursor += 5;
+        RtlCopyMemory(Cursor, "\x3D", 1); Cursor += 1;
+        Value = BufferCount;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        Cursor[0] = 0x0F; Cursor[1] = 0x83; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 14; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\xFF\xC0", 2); Cursor += 2;
+        RtlCopyMemory(Cursor, "\x89\x42\x08", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\xFF\xC8", 2); Cursor += 2;
+        Cursor[0] = 0xE9; Cursor += 1;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 3; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Labels[14] = Cursor;
+        RtlCopyMemory(Cursor, "\xC7\x42\x08", 3); Cursor += 3;
+        Value = 0xFFFFFFFFUL;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        Cursor[0] = 0xE9; Cursor += 1;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        Labels[13] = Cursor;
+        RtlCopyMemory(Cursor, "\x8B\x42\x08", 3); Cursor += 3;
+        RtlCopyMemory(Cursor, "\x85\xC0", 2); Cursor += 2;
+        Cursor[0] = 0x0F; Cursor[1] = 0x84; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\x3D", 1); Cursor += 1;
+        Value = BufferCount;
+        RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        Cursor[0] = 0x0F; Cursor[1] = 0x87; Cursor += 2;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+        RtlCopyMemory(Cursor, "\xFF\xC8", 2); Cursor += 2;
+        Cursor[0] = 0xE9; Cursor += 1;
+        FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 3; ++FixupCount;
+        RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+    }
+    else {
+        if (SkipCount) {
+            RtlCopyMemory(Cursor, "\x48\x3D", 2); Cursor += 2;
+            Value = SkipAfter;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            Cursor[0] = 0x0F; Cursor[1] = 0x82; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 4; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            RtlCopyMemory(Cursor, "\x48\x3D", 2); Cursor += 2;
+            Value = SkipAfter + SkipCount;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            Cursor[0] = 0x0F; Cursor[1] = 0x82; Cursor += 2;
+            FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 2; ++FixupCount;
+            RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            RtlCopyMemory(Cursor, "\x48\x2D", 2); Cursor += 2;
+            Value = SkipCount;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+        }
+        Labels[4] = Cursor;
+        if (FillMode == 4) {
+            if ((BufferCount & (BufferCount - 1)) == 0) {
+                RtlCopyMemory(Cursor, "\x25", 1); Cursor += 1;
+                Value = BufferCount - 1;
+                RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            }
+            else {
+                RtlCopyMemory(Cursor, "\x31\xD2", 2); Cursor += 2;
+                RtlCopyMemory(Cursor, "\x41\xBA", 2); Cursor += 2;
+                Value = BufferCount;
+                RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+                RtlCopyMemory(Cursor, "\x49\xF7\xF2", 3); Cursor += 3;
+                RtlCopyMemory(Cursor, "\x48\x89\xD0", 3); Cursor += 3;
+            }
+        }
+        else {
+            RtlCopyMemory(Cursor, "\x48\x3D", 2); Cursor += 2;
+            Value = BufferCount;
+            RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            if (FillMode == 0) {
+                Cursor[0] = 0x0F; Cursor[1] = 0x83; Cursor += 2;
+                FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+                RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+            }
+            else {
+                Cursor[0] = 0x0F; Cursor[1] = 0x82; Cursor += 2;
+                FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 3; ++FixupCount;
+                RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+                RtlCopyMemory(Cursor, "\xB8", 1); Cursor += 1;
+                Value = BufferCount - 1;
+                RtlCopyMemory(Cursor, &Value, 4); Cursor += 4;
+            }
+        }
+    }
+    Labels[3] = Cursor;
+    RtlCopyMemory(Cursor, "\x49\xBB", 2); Cursor += 2;
+    Value64 = (ULONG64)(ULONG_PTR)StringTable;
+    RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+    RtlCopyMemory(Cursor, "\x49\x8B\x0C\xC3", 4); Cursor += 4;
+    Cursor[0] = 0xE9; Cursor += 1;
+    FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+    RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+    Labels[1] = Cursor;
+    RtlCopyMemory(Cursor, "\x48\xB9", 2); Cursor += 2;
+    Value64 = (ULONG64)(ULONG_PTR)EmptyPtr;
+    RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+    Cursor[0] = 0xE9; Cursor += 1;
+    FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+    RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+    Labels[2] = Cursor;
+    RtlCopyMemory(Cursor, "\x48\xB9", 2); Cursor += 2;
+    Value64 = (ULONG64)(ULONG_PTR)SpacePtr;
+    RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+    Cursor[0] = 0xE9; Cursor += 1;
+    FixupAddr[FixupCount] = Cursor; FixupLabel[FixupCount] = 0; ++FixupCount;
+    RtlCopyMemory(Cursor, "\x00\x00\x00\x00", 4); Cursor += 4;
+    Labels[0] = Cursor;
+    RtlCopyMemory(Cursor, Expected, 15); Cursor += 15;
+    RtlCopyMemory(Cursor, "\x49\xBA", 2); Cursor += 2;
+    Value64 = (ULONG64)(ULONG_PTR)((PUCHAR)VidDisplayStringAddr + 15);
+    RtlCopyMemory(Cursor, &Value64, 8); Cursor += 8;
+    RtlCopyMemory(Cursor, "\x41\xFF\xE2", 3); Cursor += 3;
+    if (Failed || Cursor > End) {
+        Status = STATUS_INTERNAL_ERROR;
+        goto Failure;
+    }
+    for (Index = 0; Index < FixupCount; ++Index) {
+        if (!Labels[FixupLabel[Index]]) {
+            Status = STATUS_INTERNAL_ERROR;
+            goto Failure;
+        }
+        Offset = (LONG_PTR)(Labels[FixupLabel[Index]] - (FixupAddr[Index] + 4));
+        if (Offset < (-2147483647LL - 1) || Offset > 2147483647LL) {
+            Status = STATUS_INTERNAL_ERROR;
+            goto Failure;
+        }
+        Relative = (LONG)Offset;
+        RtlCopyMemory(FixupAddr[Index], &Relative, sizeof(Relative));
+    }
+    OriginalCode = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, 15, '7diV');
+    if (!OriginalCode) {
+        LogPrintf(77, 0, "ExAllocatePoolWithTag_2 (in InstallVidDisplayStringHook) Failed!\n");
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Failure;
+    }
+    RtlCopyMemory(OriginalCode, VidDisplayStringAddr, 15);
+    RtlFillMemory(PatchBytes, 15, 0x90);
+    PatchBytes[0] = 0x49;
+    PatchBytes[1] = 0xBA;
+    Value64 = (ULONG64)(ULONG_PTR)Block;
+    RtlCopyMemory(PatchBytes + 2, &Value64, 8);
+    PatchBytes[10] = 0x41;
+    PatchBytes[11] = 0xFF;
+    PatchBytes[12] = 0xE2;
+    KeMemoryBarrier();
+    Status = WriteMemory(VidDisplayStringAddr, PatchBytes, 15);
+    if (!NT_SUCCESS(Status) || RtlCompareMemory(VidDisplayStringAddr, PatchBytes, 15) != 15) {
+        if (NT_SUCCESS(Status)) Status = STATUS_INTERNAL_ERROR;
+        WriteMemory(VidDisplayStringAddr, OriginalCode, 15);
+        ExFreePoolWithTag(OriginalCode, '7diV');
+        ExFreePoolWithTag(Block, '7diV');
+        return Status;
+    }
+    Info->TargetAddress = VidDisplayStringAddr;
+    Info->OriginalCode = OriginalCode;
+    Info->PatchSize = 15;
+    Info->Trampoline = Block;
+    Info->Variable = NULL;
+    Info->Installed = TRUE;
+    KeMemoryBarrier();
+    LogPrintf(77, 0, "InstallBcpDisplayCriticalStringHook Succeeded!\n");
+    return STATUS_SUCCESS;
+Failure:
+    LogPrintf(77, 0, "InstallBcpDisplayCriticalStringHook Failed!\n");
+    if (OriginalCode) ExFreePoolWithTag(OriginalCode, '7diV');
+    if (Block) ExFreePoolWithTag(Block, '7diV');
+    return Status;
+}
 VOID UninstallBgpFwDisplayBugCheckScreenHook() {
     if (!g_BgpFwDisplayBugCheckScreenHookInfo.Installed) return;
     if (!g_BgpFwDisplayBugCheckScreenHookInfo.TargetAddress || !g_BgpFwDisplayBugCheckScreenHookInfo.OriginalCode || !g_BgpFwDisplayBugCheckScreenHookInfo.Trampoline) { LogPrintf(77, 0, "UninstallBgpFwDisplayBugCheckScreenHook Failed!\n"); return; }
@@ -1816,7 +2533,7 @@ NTSTATUS InstallBgpFwDisplayBugCheckScreenHook(PVOID BgpFwDisplayBugCheckScreenA
     __except (EXCEPTION_EXECUTE_HANDLER) { LogPrintf(77, 0, "Invalid Parameter (in InstallBgpFwDisplayBugCheckScreenHook)"); return STATUS_INVALID_PARAMETER; }
     if ((ULONG64)Snapshot.H * (ULONG64)Snapshot.W != (ULONG64)OriginalSrc.W * (ULONG64)OriginalSrc.H || Snapshot.BitsPerPixel != 0x20 || Snapshot.Stride != OriginalSrc.Stride || Snapshot.Flags != 0) return STATUS_INVALID_PARAMETER;
     if (PixelDataBytes && (!Snapshot.PixelData || (ULONG_PTR)Snapshot.PixelData > (ULONG_PTR)-1 - PixelDataBytes)) return STATUS_INVALID_PARAMETER;
-    PatchAddress = (PUCHAR)BgpFwDisplayBugCheckScreenAddr + (winver == WIN_10 ? 0x2A7 : (winver == WIN_11_24H2 || winver == WIN_11_26H1 ? 0x279 : ((winver == WIN_11_25H2 || winver == WIN_11_24H2_6899) ? 0x273 : 0x26D)));
+    PatchAddress = (PUCHAR)BgpFwDisplayBugCheckScreenAddr + (winver == WIN_10 ? 0x2A7 : (winver == WIN_11_24H2 || winver == WIN_11_26H1 ? 0x279 : ((winver == WIN_11_25H2 || winver == WIN_11_24H2_6899 || winver == WIN_11_24H2_9974) ? 0x273 : 0x26D)));
     ReadMemory(PatchAddress, Probe, sizeof(Probe));
     if (Probe[0] != 0xE8) {
         if (Probe[0] != 0x48 || Probe[1] != 0x8B || Probe[2] != 0x0D || Probe[7] != 0x48 || Probe[8] != 0x8D || Probe[9] != 0x54 || Probe[10] != 0x24 || Probe[11] != 0x38 || Probe[12] != 0xE8) { LogPrintf(77, 0, "Invalid Parameter or Not Supported (in InstallBgpFwDisplayBugCheckScreenHook)"); return STATUS_NOT_SUPPORTED; }
@@ -1831,7 +2548,11 @@ NTSTATUS InstallBgpFwDisplayBugCheckScreenHook(PVOID BgpFwDisplayBugCheckScreenA
     DataOffset = (sizeof(Trampoline) + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     PixelOffset = (DataOffset + sizeof(Snapshot) + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     AllocationSize = PixelOffset + OriginalSrc.Stride + sizeof(ULONG);
+#if NTDDI_VERSION >= 0x06010000
     Block = (PUCHAR)ExAllocatePool(NonPagedPoolExecute, AllocationSize);
+#else
+    Block = (PUCHAR)ExAllocatePool(NonPagedPool, AllocationSize);
+#endif
     if (!Block) { LogPrintf(77, 0, "ExAllocatePool_1 (in InstallBgpFwDisplayBugCheckScreenHook) Failed!\n"); return STATUS_INSUFFICIENT_RESOURCES; }
     RtlZeroMemory(Block, AllocationSize);
     StoredData = (PGP_RECT_DESC)(Block + DataOffset);
@@ -1916,7 +2637,11 @@ NTSTATUS InstallBcpDisplayErrorInformationModernizedHook(PVOID BcpDisplayErrorIn
     BufferBytes = (CharCount + 1) * sizeof(WCHAR);
     OriginalOffset = (TrampolineSize + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     StringOffset = (OriginalOffset + sizeof(Patch) + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
+#if NTDDI_VERSION >= 0x06010000
     Block = (PUCHAR)ExAllocatePool(NonPagedPoolExecute, StringOffset + BufferBytes);
+#else
+    Block = (PUCHAR)ExAllocatePool(NonPagedPool, StringOffset + BufferBytes);
+#endif
     if (!Block) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(Block, StringOffset + BufferBytes);
     StoredText = (PWSTR)(Block + StringOffset);
@@ -1983,45 +2708,21 @@ NTSTATUS CreateOrClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return STATUS_SUCCESS;
 }
-VOID DisplayString(PWSTR String, ULONG TextSize, ULONG TbackColor, ULONG TforeColor, ULONG64 backgroundColor, ULONG X, ULONG Y, BOOLEAN ClearScreen) {
-    if (!g_BgpTxtDisplayCharacterHookInfo.Installed) InstallBgpTxtDisplayCharacterHook(g_BgpTxtDisplayCharacter, TbackColor, TforeColor);
-    else {
-        *g_tbcolor = TbackColor;
-        *g_tfcolor = TforeColor;
-    }
-    g_LogBufSize = 0;
-    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
-    ULONG BcpCursor[] = { X, Y, winver >= WIN_11_25H2 ? (winver == WIN_11_26H1 ? Y : 0) : X };
-    WriteMemory(FindBcpCursor(), BcpCursor, sizeof(BcpCursor));
-    UNICODE_STRING Text;
-    RtlInitUnicodeString(&Text, String);
-    PauseCPU();
-    NTUNICODE_STRING NTText = { Text.Length, Text.MaximumLength, 0, Text.Buffer };
-    ((VOID(*)())FindBgpFwAcquireLock())();
-    if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(backgroundColor);
-    _BcpDisplayCriticalString BcpDisplayCriticalString = (_BcpDisplayCriticalString)g_BcpDisplayCriticalString;
-    BcpDisplayCriticalString(&NTText, TextSize, 0, 2);
-    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
-}
-VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULONG H, BOOLEAN ClearScreen) {
-    g_LogBufSize = 0;
-    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
-    PauseCPU();
-    if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(bgColor);
-    _BgpGxDrawRectangle BgpGxDrawRectangle = (_BgpGxDrawRectangle)g_BgpGxDrawRectangle;
-    GP_RECT_DESC pSrcInfo;
-    pSrcInfo.H = H;
-    pSrcInfo.W = W;
-    pSrcInfo.BitsPerPixel = 0x20;
-    pSrcInfo.Stride = W * H * pSrcInfo.BitsPerPixel / (winver > WIN_11_26H1 ? 8 : 4);
-    pSrcInfo.Flags = winver > WIN_11_26H1 ? 8 : 0;
-    pSrcInfo.Padding = 0;
-    pSrcInfo.PixelData = Image;
-    GP_DST_INFO pDstInfo;
-    pDstInfo.DstX = X;
-    pDstInfo.DstY = Y;
-    BgpGxDrawRectangle(&pSrcInfo, &pDstInfo);
-    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
+ULONG backColor = 0;
+ULONG foreColor = 0;
+VOID ChangeBSODColor(KBUGCHECK_CALLBACK_REASON Reason, struct _KBUGCHECK_REASON_CALLBACK_RECORD* Record, PVOID ReasonSpecificData, ULONG ReasonSpecificDataLength) {
+    UNREFERENCED_PARAMETER(Reason);
+    UNREFERENCED_PARAMETER(Record);
+    UNREFERENCED_PARAMETER(ReasonSpecificData);
+    UNREFERENCED_PARAMETER(ReasonSpecificDataLength);
+    __outbyte(0x3C8, 4);
+    __outbyte(0x3C9, (UCHAR)backColor);
+    __outbyte(0x3C9, (UCHAR)(backColor >> 8));
+    __outbyte(0x3C9, (UCHAR)(backColor >> 16));
+    __outbyte(0x3C8, 0x0F);
+    __outbyte(0x3C9, (UCHAR)foreColor);
+    __outbyte(0x3C9, (UCHAR)(foreColor >> 8));
+    __outbyte(0x3C9, (UCHAR)(foreColor >> 16));
 }
 VOID RainbowBSOD(KBUGCHECK_CALLBACK_REASON Reason, struct _KBUGCHECK_REASON_CALLBACK_RECORD* Record, PVOID ReasonSpecificData, ULONG ReasonSpecificDataLength) {
     ULONG dword_180004144 = 0;
@@ -2137,20 +2838,65 @@ VOID RainbowBSOD(KBUGCHECK_CALLBACK_REASON Reason, struct _KBUGCHECK_REASON_CALL
         }
     }
 }
-ULONG backColor = 0;
-ULONG foreColor = 0;
-VOID ChangeBSODColor(KBUGCHECK_CALLBACK_REASON Reason, struct _KBUGCHECK_REASON_CALLBACK_RECORD* Record, PVOID ReasonSpecificData, ULONG ReasonSpecificDataLength) {
-    UNREFERENCED_PARAMETER(Record);
-    UNREFERENCED_PARAMETER(ReasonSpecificData);
-    UNREFERENCED_PARAMETER(ReasonSpecificDataLength);
-    __outbyte(0x3C8, 4);
-    __outbyte(0x3C9, (UCHAR)backColor);
-    __outbyte(0x3C9, (UCHAR)(backColor >> 8));
-    __outbyte(0x3C9, (UCHAR)(backColor >> 16));
-    __outbyte(0x3C8, 0x0F);
-    __outbyte(0x3C9, (UCHAR)foreColor);
-    __outbyte(0x3C9, (UCHAR)(foreColor >> 8));
-    __outbyte(0x3C9, (UCHAR)(foreColor >> 16));
+VOID DisplayString(PWSTR String, ULONG TextSize, ULONG TbackColor, ULONG TforeColor, ULONG64 backgroundColor, ULONG X, ULONG Y, BOOLEAN ClearScreen) {
+    if (!g_BgpTxtDisplayCharacterHookInfo.Installed) InstallBgpTxtDisplayCharacterHook(g_BgpTxtDisplayCharacter, TbackColor, TforeColor);
+    else {
+        *g_tbcolor = TbackColor;
+        *g_tfcolor = TforeColor;
+    }
+    g_LogBufSize = 0;
+    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
+    ULONG BcpCursor[] = { X, Y, winver >= WIN_11_25H2 ? (winver == WIN_11_26H1 ? Y : 0) : X };
+    WriteMemory(FindBcpCursor(), BcpCursor, sizeof(BcpCursor));
+    UNICODE_STRING Text;
+    RtlInitUnicodeString(&Text, String);
+    PauseCPU();
+    NTUNICODE_STRING NTText = { Text.Length, Text.MaximumLength, 0, Text.Buffer };
+    ((VOID(*)())FindBgpFwAcquireLock())();
+    if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(backgroundColor);
+    _BcpDisplayCriticalString BcpDisplayCriticalString = (_BcpDisplayCriticalString)g_BcpDisplayCriticalString;
+    BcpDisplayCriticalString(&NTText, TextSize, 0, 2);
+    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
+}
+VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULONG H, BOOLEAN ClearScreen) {
+    g_LogBufSize = 0;
+    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
+    PauseCPU();
+    if (ClearScreen) ((VOID(*)(ULONG))g_BgpClearScreen)(bgColor);
+    _BgpGxDrawRectangle BgpGxDrawRectangle = (_BgpGxDrawRectangle)g_BgpGxDrawRectangle;
+    GP_RECT_DESC pSrcInfo;
+    pSrcInfo.H = H;
+    pSrcInfo.W = W;
+    pSrcInfo.BitsPerPixel = 0x20;
+    pSrcInfo.Stride = W * H * pSrcInfo.BitsPerPixel / (winver > WIN_11_26H1 ? 8 : 4);
+    pSrcInfo.Flags = winver > WIN_11_26H1 ? 8 : 0;
+    pSrcInfo.Padding = 0;
+    pSrcInfo.PixelData = Image;
+    GP_DST_INFO pDstInfo;
+    pDstInfo.DstX = X;
+    pDstInfo.DstY = Y;
+    BgpGxDrawRectangle(&pSrcInfo, &pDstInfo);
+    WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
+}
+VOID DisplayString7(ULONG BgLeft, ULONG BgTop, ULONG BgRight, ULONG BgBottom, ULONG BgColor, ULONG TextColor, ULONG SRLeft, ULONG SRTop, ULONG SRRight, ULONG SRBottom, USHORT X, USHORT Y, PCSTR String, BOOLEAN ClearScreen, ULONG BgColorEx = NULL, ULONG TextColorEx = NULL) {
+    KeIpiGenericCall(Disable, HIGH_LEVEL);
+    InbvAcquireDisplayOwnership();
+    if (ClearScreen) {
+        InbvResetDisplay();
+        InbvSolidColorFill(BgLeft, BgTop, BgRight, BgBottom, BgColorEx ? 4 : BgColor);
+    }
+    InbvSetTextColor(TextColorEx ? 15 : TextColor);
+    InbvInstallDisplayStringFilter(NULL);
+    InbvEnableDisplayString(TRUE);
+    InbvSetScrollRegion(SRLeft, SRTop, SRRight, SRBottom);
+    WriteMemory(Findcurr_xy(TRUE), &X, 2);
+    WriteMemory(Findcurr_xy(FALSE), &Y, 2);
+    InbvDisplayString(String);
+    if (BgColorEx && TextColorEx) {
+        backColor = BgColorEx;
+        foreColor = TextColorEx;
+        ChangeBSODColor((KBUGCHECK_CALLBACK_REASON)NULL, NULL, NULL, NULL);
+    }
 }
 VOID Thread(PVOID) {
     UCHAR c3 = 0xC3;
@@ -2180,9 +2926,7 @@ VOID UninstallWin7StopCodeHook()
     if (!g_Win7StopCodeHooked) return;
     KIRQL oldIrql;
     KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
-    __writecr0(__readcr0() & (~(1 << 16)));
-    RtlMoveMemory(g_Win7StopCodeHookTarget, g_Win7StopCodeOrigCode, g_Win7StopCodeOrigSize);
-    __writecr0(__readcr0() | (1 << 16));
+    WriteMemory(g_Win7StopCodeHookTarget, g_Win7StopCodeOrigCode, g_Win7StopCodeOrigSize);
     KeLowerIrql(oldIrql);
     ExFreePoolWithTag(g_Win7StopCodeOrigCode, 'Ogn7');
     g_Win7StopCodeHookTarget = NULL;
@@ -2192,12 +2936,15 @@ VOID UninstallWin7StopCodeHook()
 }
 VOID UninstallAllHooks() {
     UninstallBcpDisplayCriticalStringHook();
+    UninstallVidDisplayStringHook();
     UninstallKeGetBugMessageTextHook();
     UninstallWin7StopCodeHook();
     PVOID pKiBugCheckDriver = FindKiBugCheckDriver();
     UCHAR Zero[8];
     RtlZeroMemory(Zero, 8);
     WriteMemory(pKiBugCheckDriver, Zero, sizeof(PVOID));
+    if (winver < WIN_11_24H2_6899) WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\0", 1);
+    else WriteMemory(FindFeatureEnabledBsodRejuvenation(), "\1", 1);
     if (g_WhatFailedString) { FreePwchar(g_WhatFailedString); g_WhatFailedString = NULL; }
     if (g_WhatFailedUnicodeString) { ExFreePool(g_WhatFailedUnicodeString); g_WhatFailedUnicodeString = NULL; }
     if (g_WhatFailedCallAddress && g_WhatFailedCallInstruction) WriteMemory(g_WhatFailedCallAddress, g_WhatFailedCallInstruction, 5);
@@ -2441,7 +3188,7 @@ ULONG_PTR Display(ULONG_PTR) {
         WRITE_PORT_UCHAR((PUCHAR)0x3C0, 0x10);
         WRITE_PORT_UCHAR((PUCHAR)0x3C0, v);
     }
-    if (VGARainbow) for (UCHAR i = 0; ; i = i == 0xF ? i = 0 : ++i) WriteVGAVideoMemory(VGAString, i, 0xF - i, VGABlink);
+    if (VGARainbow) { __writecr8(HIGH_LEVEL); for (UCHAR i = 0; ; i = i == 0xF ? i = 0 : ++i) WriteVGAVideoMemory(VGAString, i, 0xF - i, VGABlink); }
     else WriteVGAVideoMemory(VGAString, VGABackColor, VGAForeColor, VGABlink);
     return 0;
 }
@@ -2554,8 +3301,11 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             PWCHAR pUni = NULL;
             if (NT_SUCCESS(ConvertCharToPwchar(p, &pUni))) {
                 PVOID pKiDisplayBlueScreen = FindKiDisplayBlueScreen();
-                if (pKiDisplayBlueScreen && winver == WIN_7) {
+                if (pKiDisplayBlueScreen && (winver == WIN_VISTA || winver == WIN_7)) {
+                    UninstallWin7StopCodeHook();
                     unsigned char pattern[] = { 0x48, 0x8B, 0x05, 0x0E, 0x7A, 0x11, 0x00, 0x4C, 0x8B, 0x1D, 0x0F, 0x7A, 0x11, 0x00, 0x44, 0x8B, 0x0D, 0xE8, 0x79, 0x11, 0x00, 0x4C, 0x89, 0x5C, 0x24, 0x38, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x8B, 0x05, 0xE7, 0x79, 0x11, 0x00, 0x4C, 0x8D, 0x05, 0x70, 0x44, 0xF5, 0xFF, 0x48, 0x8D, 0x4C, 0x24, 0x40, 0x48, 0x89, 0x44, 0x24, 0x28, 0x48, 0x8B, 0x05, 0xC7, 0x79, 0x11, 0x00, 0x48, 0x8B, 0xD7, 0x48, 0x89, 0x44, 0x24, 0x20, 0xE8, 0x02, 0xF4, 0xF8, 0xFF, 0x48, 0x8D, 0x4C, 0x24, 0x40 };
+                    unsigned char pattern2[] = { 0x48, 0x8B, 0x05, 0xEE, 0xD6, 0x0E, 0x00, 0x4C, 0x8B, 0x1D, 0xEF, 0xD6, 0x0E, 0x00, 0x44, 0x8B, 0x0D, 0xC8, 0xD6, 0x0E, 0x00, 0x4C, 0x89, 0x5C, 0x24, 0x38, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x8B, 0x05, 0xC7, 0xD6, 0x0E, 0x00, 0x4C, 0x8D, 0x05, 0xA0, 0xFF, 0xF8, 0xFF, 0x48, 0x8D, 0x4C, 0x24, 0x40, 0x48, 0x89, 0x44, 0x24, 0x28, 0x48, 0x8B, 0x05, 0xA7, 0xD6, 0x0E, 0x00, 0x48, 0x8B, 0xD7, 0x48, 0x89, 0x44, 0x24, 0x20, 0xE8, 0xB2, 0xD2, 0xFC, 0xFF, 0x48, 0x8D, 0x4C, 0x24, 0x40 };
+                    unsigned char* Rpattern = (winver == WIN_7) ? pattern : pattern2;
                     unsigned char mov[10] = { 0x48, 0xB9 };
                     unsigned char stopcode[sizeof(pattern) / sizeof(unsigned char)] = { 0 };
                     for (ULONG i = 0; i < (sizeof(pattern) / sizeof(unsigned char) - sizeof(mov) / sizeof(unsigned char)); i++) stopcode[i] = 0x90;
@@ -2564,14 +3314,12 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     RtlCopyMemory(stopcodetext, p, decodedSpLen + 1);
                     *(ULONG_PTR*)&mov[2] = (ULONG_PTR)stopcodetext;
                     RtlMoveMemory(stopcode + (sizeof(pattern) / sizeof(unsigned char) - sizeof(mov) / sizeof(unsigned char)), mov, sizeof(mov) / sizeof(unsigned char));
-                    ULONG_PTR StopcodeAddress = FindAddress(pKiDisplayBlueScreen, pattern, 0x10000, sizeof(pattern) / sizeof(unsigned char));
+                    ULONG_PTR StopcodeAddress = FindAddress(pKiDisplayBlueScreen, Rpattern, 0x10000, sizeof(pattern) / sizeof(unsigned char));
                     ULONG patternLen = sizeof(pattern) / sizeof(unsigned char);
                     SIZE_T origSize = patternLen;
                     PUCHAR origWin7 = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, origSize, 'Ogn7');
                     if (origWin7) ReadMemory((PVOID)StopcodeAddress, origWin7, origSize);
-                    __writecr0(__readcr0() & (~(1 << 16)));
-                    RtlMoveMemory((void*)StopcodeAddress, stopcode, sizeof(pattern) / sizeof(unsigned char));
-                    __writecr0(__readcr0() | (1 << 16));
+                    WriteMemory((void*)StopcodeAddress, stopcode, sizeof(pattern) / sizeof(unsigned char));
                     if (origWin7) {
                         g_Win7StopCodeHookTarget = (PVOID)StopcodeAddress;
                         g_Win7StopCodeOrigCode = origWin7;
@@ -2583,7 +3331,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     if (winver > WIN_7 && winver < WIN_11_24H2_6899) InstallKeGetBugMessageTextHook(FindKeGetBugMessageText(), pUni, wcslen(pUni) + 1);
                     else {
                         ULONG Offset = 0;
-                        if (winver == WIN_11_24H2_6899 || winver == WIN_11_25H2) Offset = 0x22E;
+                        if (winver >= WIN_11_24H2_6899 && winver <= WIN_11_25H2) Offset = 0x22E;
                         else if (winver == WIN_11_26H1) Offset = 0x222;
                         else if (winver == WIN_11_27H2) Offset = 0x211;
                         if (!NT_SUCCESS(InstallBcpDisplayErrorInformationModernizedHook((PVOID)((ULONG64)g_BcpDisplayErrorInformationModernized + Offset), pUni, wcslen(pUni) + 1))) InstallKeGetBugMessageTextHook(FindKeGetBugMessageText(), pUni, wcslen(pUni) + 1);
@@ -2607,7 +3355,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     ULONG Offset = 0;
                     UCHAR nop[5];
                     RtlFillMemory(nop, 5, 0x90);
-                    if (winver == WIN_7) Offset = 0x1EB;
+                    if (winver == WIN_VISTA || winver == WIN_7) Offset = 0x1EB;
                     else if (winver == WIN_8) Offset = 0xB1;
                     else if (winver >= WIN_10 && winver <= WIN_11_25H2) Offset = 0xDE;
                     else if (winver == WIN_11_26H1) Offset = 0xDA;
@@ -2678,6 +3426,50 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
             if (NT_SUCCESS(textStatus)) {
                 if (!argc) textStatus = STATUS_INVALID_PARAMETER;
+                else if (winver == WIN_7) {
+                    PCHAR* ansiArgs = NULL;
+                    ULONG ansiCount = 0;
+                    ULONG wi;
+                    if (mode > 3) textStatus = STATUS_INVALID_PARAMETER;
+                    else {
+                        ansiArgs = (PCHAR*)ExAllocatePoolWithTag(NonPagedPool, (argc + 1) * sizeof(PCHAR), 'StcA');
+                        if (!ansiArgs) textStatus = STATUS_INSUFFICIENT_RESOURCES;
+                        else {
+                            RtlZeroMemory(ansiArgs, (argc + 1) * sizeof(PCHAR));
+                            for (wi = 0; wi < argc; ++wi) {
+                                SIZE_T len = 0;
+                                SIZE_T j;
+                                BOOLEAN asciiOk = TRUE;
+                                PCHAR ansi;
+                                while (args[wi][len]) {
+                                    if (args[wi][len] > 0x7F) {
+                                        asciiOk = FALSE;
+                                        break;
+                                    }
+                                    ++len;
+                                }
+                                if (!asciiOk) {
+                                    textStatus = STATUS_INVALID_PARAMETER;
+                                    break;
+                                }
+                                ansi = (PCHAR)ExAllocatePoolWithTag(NonPagedPool, len + 1, 'StcA');
+                                if (!ansi) {
+                                    textStatus = STATUS_INSUFFICIENT_RESOURCES;
+                                    break;
+                                }
+                                for (j = 0; j < len; ++j) {
+                                    ansi[j] = (CHAR)args[wi][j];
+                                }
+                                ansi[len] = 0;
+                                ansiArgs[wi] = ansi;
+                                ++ansiCount;
+                            }
+                            if (NT_SUCCESS(textStatus)) textStatus = InstallVidDisplayStringHook(g_VidDisplayString, mode, ansiArgs[0], argc > 1 ? ansiArgs + 1 : NULL);
+                            for (wi = 0; wi < ansiCount; ++wi) if (ansiArgs[wi]) ExFreePoolWithTag(ansiArgs[wi], 'StcA');
+                            ExFreePoolWithTag(ansiArgs, 'StcA');
+                        }
+                    }
+                }
                 else {
                     textStatus = InstallBcpDisplayCriticalStringHook(g_BcpDisplayCriticalString, mode, args[0], argc > 1 ? args + 1 : NULL);
                     if (textStatus == STATUS_INVALID_PARAMETER_1) textStatus = InstallBcpDisplayCriticalStringHook(g_BcpDisplayCriticalStringCentered, mode, args[0], argc > 1 ? args + 1 : NULL);
@@ -2687,39 +3479,22 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             ExFreePoolWithTag(args, 'StcA');
             return textStatus;
         }
-        else if (p[0] == 'D' && p[1] == 'S' && p[2] == ' ') { //DisplayString & DisplayImage
+        else if (p[0] == 'V' && p[1] == '7' && p[2] == ' ') { //VGA DisplayString For Windows7
             CHAR* cmd = p + 3;
-            BOOLEAN loop = FALSE;
             while (*cmd == ' ' || *cmd == '\t') cmd++;
-            if (*cmd == 'L') { loop = TRUE; cmd++; }
             if (*cmd == '{') cmd++;
-            if (winver == WIN_7) loop = FALSE;
-            struct _OP_NODE {
+            struct _V7_NODE {
                 LIST_ENTRY ListEntry;
                 UCHAR Type;
                 union {
                     struct {
                         CHAR* Str;
-                        ULONG TextSize;
-                        ULONG TbackColor;
-                        ULONG TforeColor;
-                        ULONG64 BgColor;
-                        ULONG X, Y;
-                        BOOLEAN ClearScreen;
-                        BOOLEAN IsWin7;
-                        ULONG Win7BackColor;
-                        ULONG Win7ForeColor;
-                        BOOLEAN Win7Blink;
-                        BOOLEAN Win7Vga80x25;
-                        BOOLEAN Win7Rainbow;
+                        ULONG BackColor;
+                        ULONG ForeColor;
+                        BOOLEAN Blink;
+                        BOOLEAN Vga80x25;
+                        BOOLEAN Rainbow;
                     } StringOp;
-                    struct {
-                        ULONG* ImageData;
-                        ULONG Count;
-                        ULONG64 BgColor;
-                        ULONG X, Y, W, H;
-                        BOOLEAN ClearScreen;
-                    } ImageOp;
                     struct {
                         ULONGLONG Milliseconds;
                     } SleepOp;
@@ -2731,9 +3506,9 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             while (*cmd && *cmd != '}') {
                 while (*cmd == ' ' || *cmd == '\t') cmd++;
                 if (*cmd == '\0' || *cmd == '}') break;
-                struct _OP_NODE* node = (struct _OP_NODE*)ExAllocatePoolWithTag(NonPagedPool, sizeof(struct _OP_NODE), 'OpNd');
+                struct _V7_NODE* node = (struct _V7_NODE*)ExAllocatePoolWithTag(NonPagedPool, sizeof(struct _V7_NODE), 'OpNd');
                 if (!node) return STATUS_INSUFFICIENT_RESOURCES;
-                RtlZeroMemory(node, sizeof(struct _OP_NODE));
+                RtlZeroMemory(node, sizeof(struct _V7_NODE));
                 InsertTailList(&opListHead, &node->ListEntry);
                 if (cmd[0] == 'S' && cmd[1] == 'L') {
                     node->Type = 3;
@@ -2770,22 +3545,298 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     node->StringOp.Str = ansiStr;
                     CHAR* numStart = strEnd + 1;
                     while (*numStart == ' ' || *numStart == '\t') numStart++;
-                    if (winver == WIN_7) {
-                        node->StringOp.IsWin7 = TRUE;
-                        ULONG backColor, foreColor, blink, vga80x25, rainbow;
-                        int converted = sscanf_s(numStart, "%x %x %x %x %x", &backColor, &foreColor, &blink, &vga80x25, &rainbow);
-                        if (converted != 5) {
-                            parseError = TRUE;
-                            break;
-                        }
-                        node->StringOp.Win7BackColor = backColor;
-                        node->StringOp.Win7ForeColor = foreColor;
-                        node->StringOp.Win7Blink = (BOOLEAN)blink;
-                        node->StringOp.Win7Vga80x25 = (BOOLEAN)vga80x25;
-                        node->StringOp.Win7Rainbow = (BOOLEAN)rainbow;
+                    ULONG backColor, foreColor, blink, vga80x25, rainbow;
+                    int converted = sscanf_s(numStart, "%x %x %x %x %x", &backColor, &foreColor, &blink, &vga80x25, &rainbow);
+                    if (converted != 5) {
+                        parseError = TRUE;
+                        break;
                     }
-                    else {
-                        node->StringOp.IsWin7 = FALSE;
+                    node->StringOp.BackColor = backColor;
+                    node->StringOp.ForeColor = foreColor;
+                    node->StringOp.Blink = (BOOLEAN)blink;
+                    node->StringOp.Vga80x25 = (BOOLEAN)vga80x25;
+                    node->StringOp.Rainbow = (BOOLEAN)rainbow;
+                    cmd = numStart;
+                    while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
+                    if (*cmd == ',') cmd++;
+                    continue;
+                }
+                parseError = TRUE;
+                break;
+            }
+            if (parseError || !cmd || *cmd != '}') {
+                while (!IsListEmpty(&opListHead)) {
+                    PLIST_ENTRY entry = RemoveHeadList(&opListHead);
+                    struct _V7_NODE* node = CONTAINING_RECORD(entry, struct _V7_NODE, ListEntry);
+                    if (node->Type == 1) if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
+                    ExFreePoolWithTag(node, 'OpNd');
+                }
+                return STATUS_INVALID_PARAMETER;
+            }
+            PLIST_ENTRY entry;
+            for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
+                struct _V7_NODE* node = CONTAINING_RECORD(entry, struct _V7_NODE, ListEntry);
+                if (node->Type == 1) {
+                    CHAR* ansi = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strlen(node->StringOp.Str) + 1, 'DSpA');
+                    if (ansi) {
+                        RtlCopyMemory(ansi, node->StringOp.Str, strlen(node->StringOp.Str) + 1);
+                        VGAString = (UCHAR*)ansi;
+                        VGABackColor = node->StringOp.BackColor;
+                        VGAForeColor = node->StringOp.ForeColor;
+                        VGABlink = node->StringOp.Blink;
+                        VGA80x25 = node->StringOp.Vga80x25;
+                        VGARainbow = node->StringOp.Rainbow;
+                        KeIpiGenericCall(Disable, 0);
+                        InbvAcquireDisplayOwnership();
+                        KeIpiGenericCall(Display, 0);
+                        ExFreePoolWithTag(VGAString, 'DSpA');
+                        VGAString = NULL;
+                    }
+                }
+                else if (node->Type == 3) {
+                    ULONGLONG stallUs = node->SleepOp.Milliseconds * 1000;
+                    if (stallUs > 0xFFFFFFFFULL) stallUs = 0xFFFFFFFFULL;
+                    KeStallExecutionProcessor((ULONG)stallUs);
+                }
+            }
+            while (!IsListEmpty(&opListHead)) {
+                PLIST_ENTRY entry = RemoveHeadList(&opListHead);
+                struct _V7_NODE* node = CONTAINING_RECORD(entry, struct _V7_NODE, ListEntry);
+                if (node->Type == 1) {
+                    if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
+                }
+                ExFreePoolWithTag(node, 'OpNd');
+            }
+            if (!Paused) {
+                KeIpiGenericCall(Disable, 0);
+                KeIpiGenericCall(Freeze, HIGH_LEVEL);
+            }
+        }
+        else if (p[0] == 'D' && p[1] == 'S' && p[2] == ' ') { //DisplayString & DisplayImage
+            CHAR* cmd = p + 3;
+            BOOLEAN loop = FALSE;
+            while (*cmd == ' ' || *cmd == '\t') cmd++;
+            if (*cmd == 'L') { loop = TRUE; cmd++; }
+            if (*cmd == '{') cmd++;
+            if (winver == WIN_7) {
+                struct _DS7_NODE {
+                    LIST_ENTRY ListEntry;
+                    UCHAR Type;
+                    union {
+                        struct {
+                            CHAR* Str;
+                            ULONG BgLeft, BgTop, BgRight, BgBottom, BgColor, TextColor;
+                            ULONG SRLeft, SRTop, SRRight, SRBottom;
+                            USHORT X, Y;
+                            BOOLEAN ClearScreen;
+                            ULONG BgColorEx, TextColorEx;
+                        } StringOp;
+                        struct {
+                            ULONGLONG Milliseconds;
+                        } SleepOp;
+                    };
+                };
+                LIST_ENTRY opListHead;
+                InitializeListHead(&opListHead);
+                BOOLEAN parseError = FALSE;
+                BOOLEAN rgbUsed = FALSE;
+                while (*cmd && *cmd != '}') {
+                    while (*cmd == ' ' || *cmd == '\t') cmd++;
+                    if (*cmd == '\0' || *cmd == '}') break;
+                    struct _DS7_NODE* node = (struct _DS7_NODE*)ExAllocatePoolWithTag(NonPagedPool, sizeof(struct _DS7_NODE), 'OpNd');
+                    if (!node) return STATUS_INSUFFICIENT_RESOURCES;
+                    RtlZeroMemory(node, sizeof(struct _DS7_NODE));
+                    InsertTailList(&opListHead, &node->ListEntry);
+                    if (cmd[0] == 'S' && cmd[1] == 'L') {
+                        node->Type = 3;
+                        cmd += 2;
+                        while (*cmd == ' ' || *cmd == '\t') cmd++;
+                        ULONGLONG ms = 0;
+                        BOOLEAN hasDigit = FALSE;
+                        while (*cmd >= '0' && *cmd <= '9') {
+                            hasDigit = TRUE;
+                            ms = ms * 10 + (ULONGLONG)(*cmd - '0');
+                            if (ms > 4294967) ms = 4294967;
+                            cmd++;
+                        }
+                        if (!hasDigit) { parseError = TRUE; break; }
+                        node->SleepOp.Milliseconds = ms;
+                        while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
+                        if (*cmd == ',') cmd++;
+                        continue;
+                    }
+                    if (*cmd == '"') {
+                        node->Type = 1;
+                        CHAR* strStart = cmd + 1;
+                        CHAR* strEnd = strStart;
+                        while (*strEnd && *strEnd != '"') {
+                            if (*strEnd == '\\' && strEnd[1]) strEnd++;
+                            strEnd++;
+                        }
+                        if (*strEnd != '"') { parseError = TRUE; break; }
+                        ULONG strLen = (ULONG)DecodeEscapedAnsi(strStart, (ULONG)(strEnd - strStart));
+                        CHAR* ansiStr = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strLen + 1, 'DSpA');
+                        if (!ansiStr) return STATUS_INSUFFICIENT_RESOURCES;
+                        RtlCopyMemory(ansiStr, strStart, strLen);
+                        ansiStr[strLen] = '\0';
+                        node->StringOp.Str = ansiStr;
+                        CHAR* numStart = strEnd + 1;
+                        while (*numStart == ' ' || *numStart == '\t') numStart++;
+                        ULONG bl, bt, br, bb, bc, tc, sr1, sr2, sr3, sr4, x, y, cs;
+                        int converted = sscanf_s(numStart, "%x %x %x %x %x %x %x %x %x %x %x %x %x", &bl, &bt, &br, &bb, &bc, &tc, &sr1, &sr2, &sr3, &sr4, &x, &y, &cs);
+                        if (converted != 12 && converted != 13) { parseError = TRUE; break; }
+                        node->StringOp.BgLeft = bl;
+                        node->StringOp.BgTop = bt;
+                        node->StringOp.BgRight = br;
+                        node->StringOp.BgBottom = bb;
+                        node->StringOp.BgColor = bc;
+                        node->StringOp.TextColor = tc;
+                        node->StringOp.SRLeft = sr1;
+                        node->StringOp.SRTop = sr2;
+                        node->StringOp.SRRight = sr3;
+                        node->StringOp.SRBottom = sr4;
+                        node->StringOp.X = (USHORT)x;
+                        node->StringOp.Y = (USHORT)y;
+                        node->StringOp.ClearScreen = (converted == 13) ? (cs != 0) : TRUE;
+                        CHAR* rest = numStart;
+                        for (int i = 0; i < converted; i++) {
+                            while (*rest == ' ' || *rest == '\t') rest++;
+                            while (*rest && *rest != ' ' && *rest != '\t' && *rest != ',' && *rest != '}') rest++;
+                        }
+                        while (*rest == ' ' || *rest == '\t') rest++;
+                        if (*rest && *rest != ',' && *rest != '}') {
+                            ULONG eb, ef;
+                            if (sscanf_s(rest, "%x %x", &eb, &ef) != 2) { parseError = TRUE; break; }
+                            if (rgbUsed) { parseError = TRUE; break; }
+                            rgbUsed = TRUE;
+                            node->StringOp.BgColorEx = eb;
+                            node->StringOp.TextColorEx = ef;
+                        }
+                        cmd = rest;
+                        while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
+                        if (*cmd == ',') cmd++;
+                        continue;
+                    }
+                    parseError = TRUE;
+                    break;
+                }
+                if (parseError || !cmd || *cmd != '}') {
+                    while (!IsListEmpty(&opListHead)) {
+                        PLIST_ENTRY entry = RemoveHeadList(&opListHead);
+                        struct _DS7_NODE* node = CONTAINING_RECORD(entry, struct _DS7_NODE, ListEntry);
+                        if (node->Type == 1) if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
+                        ExFreePoolWithTag(node, 'OpNd');
+                    }
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if (!loop) {
+                    PLIST_ENTRY entry;
+                    for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
+                        struct _DS7_NODE* node = CONTAINING_RECORD(entry, struct _DS7_NODE, ListEntry);
+                        if (node->Type == 1) DisplayString7(node->StringOp.BgLeft, node->StringOp.BgTop, node->StringOp.BgRight, node->StringOp.BgBottom, node->StringOp.BgColor, node->StringOp.TextColor, node->StringOp.SRLeft, node->StringOp.SRTop, node->StringOp.SRRight, node->StringOp.SRBottom, node->StringOp.X, node->StringOp.Y, node->StringOp.Str, node->StringOp.ClearScreen, node->StringOp.BgColorEx, node->StringOp.TextColorEx);
+                        else if (node->Type == 3) {
+                            ULONGLONG stallUs = node->SleepOp.Milliseconds * 1000;
+                            if (stallUs > 0xFFFFFFFFULL) stallUs = 0xFFFFFFFFULL;
+                            KeStallExecutionProcessor((ULONG)stallUs);
+                        }
+                    }
+                    while (!IsListEmpty(&opListHead)) {
+                        PLIST_ENTRY entry = RemoveHeadList(&opListHead);
+                        struct _DS7_NODE* node = CONTAINING_RECORD(entry, struct _DS7_NODE, ListEntry);
+                        if (node->Type == 1) if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
+                        ExFreePoolWithTag(node, 'OpNd');
+                    }
+                    if (!Paused) {
+                        KeIpiGenericCall(Disable, 0);
+                        KeIpiGenericCall(Freeze, HIGH_LEVEL);
+                    }
+                }
+                else {
+                    while (TRUE) {
+                        PLIST_ENTRY entry;
+                        for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
+                            struct _DS7_NODE* node = CONTAINING_RECORD(entry, struct _DS7_NODE, ListEntry);
+                            if (node->Type == 1) DisplayString7(node->StringOp.BgLeft, node->StringOp.BgTop, node->StringOp.BgRight, node->StringOp.BgBottom, node->StringOp.BgColor, node->StringOp.TextColor, node->StringOp.SRLeft, node->StringOp.SRTop, node->StringOp.SRRight, node->StringOp.SRBottom, node->StringOp.X, node->StringOp.Y, node->StringOp.Str, node->StringOp.ClearScreen, node->StringOp.BgColorEx, node->StringOp.TextColorEx);
+                            else if (node->Type == 3) {
+                                ULONGLONG stallUs = node->SleepOp.Milliseconds * 1000;
+                                if (stallUs > 0xFFFFFFFFULL) stallUs = 0xFFFFFFFFULL;
+                                KeStallExecutionProcessor((ULONG)stallUs);
+                            }
+                        }
+                    }
+                }
+            }
+            else {
+                struct _OP_NODE {
+                    LIST_ENTRY ListEntry;
+                    UCHAR Type;
+                    union {
+                        struct {
+                            CHAR* Str;
+                            ULONG TextSize;
+                            ULONG TbackColor;
+                            ULONG TforeColor;
+                            ULONG64 BgColor;
+                            ULONG X, Y;
+                            BOOLEAN ClearScreen;
+                        } StringOp;
+                        struct {
+                            ULONG* ImageData;
+                            ULONG Count;
+                            ULONG64 BgColor;
+                            ULONG X, Y, W, H;
+                            BOOLEAN ClearScreen;
+                        } ImageOp;
+                        struct {
+                            ULONGLONG Milliseconds;
+                        } SleepOp;
+                    };
+                };
+                LIST_ENTRY opListHead;
+                InitializeListHead(&opListHead);
+                BOOLEAN parseError = FALSE;
+                while (*cmd && *cmd != '}') {
+                    while (*cmd == ' ' || *cmd == '\t') cmd++;
+                    if (*cmd == '\0' || *cmd == '}') break;
+                    struct _OP_NODE* node = (struct _OP_NODE*)ExAllocatePoolWithTag(NonPagedPool, sizeof(struct _OP_NODE), 'OpNd');
+                    if (!node) return STATUS_INSUFFICIENT_RESOURCES;
+                    RtlZeroMemory(node, sizeof(struct _OP_NODE));
+                    InsertTailList(&opListHead, &node->ListEntry);
+                    if (cmd[0] == 'S' && cmd[1] == 'L') {
+                        node->Type = 3;
+                        cmd += 2;
+                        while (*cmd == ' ' || *cmd == '\t') cmd++;
+                        ULONGLONG ms = 0;
+                        BOOLEAN hasDigit = FALSE;
+                        while (*cmd >= '0' && *cmd <= '9') {
+                            hasDigit = TRUE;
+                            ms = ms * 10 + (ULONGLONG)(*cmd - '0');
+                            if (ms > 4294967) ms = 4294967;
+                            cmd++;
+                        }
+                        if (!hasDigit) { parseError = TRUE; break; }
+                        node->SleepOp.Milliseconds = ms;
+                        while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
+                        if (*cmd == ',') cmd++;
+                        continue;
+                    }
+                    if (*cmd == '"') {
+                        node->Type = 1;
+                        CHAR* strStart = cmd + 1;
+                        CHAR* strEnd = strStart;
+                        while (*strEnd && *strEnd != '"') {
+                            if (*strEnd == '\\' && strEnd[1]) strEnd++;
+                            strEnd++;
+                        }
+                        if (*strEnd != '"') { parseError = TRUE; break; }
+                        ULONG strLen = (ULONG)DecodeEscapedAnsi(strStart, (ULONG)(strEnd - strStart));
+                        CHAR* ansiStr = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strLen + 1, 'DSpA');
+                        if (!ansiStr) return STATUS_INSUFFICIENT_RESOURCES;
+                        RtlCopyMemory(ansiStr, strStart, strLen);
+                        ansiStr[strLen] = '\0';
+                        node->StringOp.Str = ansiStr;
+                        CHAR* numStart = strEnd + 1;
+                        while (*numStart == ' ' || *numStart == '\t') numStart++;
                         ULONG TextSize, TbackColor, TforeColor, X, Y;
                         ULONG64 backgroundColor;
                         BOOLEAN ClearScreen;
@@ -2801,135 +3852,116 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                         node->StringOp.X = X;
                         node->StringOp.Y = Y;
                         node->StringOp.ClearScreen = (BOOLEAN)ClearScreen;
+                        cmd = numStart;
+                        while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
+                        if (*cmd == ',') cmd++;
+                        continue;
                     }
-                    cmd = numStart;
-                    while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
-                    if (*cmd == ',') cmd++;
-                    continue;
-                }
-                if (*cmd == '[') {
-                    node->Type = 2;
-                    CHAR* bracketStart = cmd + 1;
-                    CHAR* bracketEnd = bracketStart;
-                    while (*bracketEnd && *bracketEnd != ']') bracketEnd++;
-                    if (*bracketEnd != ']') {
-                        parseError = TRUE;
-                        break;
-                    }
-                    ULONG count = 1;
-                    for (CHAR* tmp = bracketStart; tmp < bracketEnd; tmp++) if (*tmp == ',') count++;
-                    ULONG* image = (ULONG*)ExAllocatePoolWithTag(NonPagedPool, count * sizeof(ULONG), 'DImg');
-                    if (!image) return STATUS_INSUFFICIENT_RESOURCES;
-                    BOOLEAN arrayOk = TRUE;
-                    ULONG index = 0;
-                    CHAR* pNum = bracketStart;
-                    while (pNum < bracketEnd) {
-                        while (pNum < bracketEnd && (*pNum == ' ' || *pNum == '\t')) pNum++;
-                        if (pNum >= bracketEnd) break;
-                        if (!((*pNum >= '0' && *pNum <= '9') || (*pNum >= 'a' && *pNum <= 'f') || (*pNum >= 'A' && *pNum <= 'F'))) {
-                            arrayOk = FALSE;
+                    if (*cmd == '[') {
+                        node->Type = 2;
+                        CHAR* bracketStart = cmd + 1;
+                        CHAR* bracketEnd = bracketStart;
+                        while (*bracketEnd && *bracketEnd != ']') bracketEnd++;
+                        if (*bracketEnd != ']') {
+                            parseError = TRUE;
                             break;
                         }
-                        ULONG value = 0;
+                        ULONG count = 1;
+                        for (CHAR* tmp = bracketStart; tmp < bracketEnd; tmp++) if (*tmp == ',') count++;
+                        ULONG* image = (ULONG*)ExAllocatePoolWithTag(NonPagedPool, count * sizeof(ULONG), 'DImg');
+                        if (!image) return STATUS_INSUFFICIENT_RESOURCES;
+                        BOOLEAN arrayOk = TRUE;
+                        ULONG index = 0;
+                        CHAR* pNum = bracketStart;
                         while (pNum < bracketEnd) {
-                            if (*pNum >= '0' && *pNum <= '9') value = (value << 4) | (ULONG)(*pNum - '0');
-                            else if (*pNum >= 'a' && *pNum <= 'f') value = (value << 4) | (ULONG)(*pNum - 'a' + 10);
-                            else if (*pNum >= 'A' && *pNum <= 'F') value = (value << 4) | (ULONG)(*pNum - 'A' + 10);
-                            else break;
-                            pNum++;
+                            while (pNum < bracketEnd && (*pNum == ' ' || *pNum == '\t')) pNum++;
+                            if (pNum >= bracketEnd) break;
+                            if (!((*pNum >= '0' && *pNum <= '9') || (*pNum >= 'a' && *pNum <= 'f') || (*pNum >= 'A' && *pNum <= 'F'))) {
+                                arrayOk = FALSE;
+                                break;
+                            }
+                            ULONG value = 0;
+                            while (pNum < bracketEnd) {
+                                if (*pNum >= '0' && *pNum <= '9') value = (value << 4) | (ULONG)(*pNum - '0');
+                                else if (*pNum >= 'a' && *pNum <= 'f') value = (value << 4) | (ULONG)(*pNum - 'a' + 10);
+                                else if (*pNum >= 'A' && *pNum <= 'F') value = (value << 4) | (ULONG)(*pNum - 'A' + 10);
+                                else break;
+                                pNum++;
+                            }
+                            if (index >= count) {
+                                arrayOk = FALSE;
+                                break;
+                            }
+                            image[index++] = value;
+                            while (pNum < bracketEnd && (*pNum == ' ' || *pNum == '\t')) pNum++;
+                            if (index < count) {
+                                if (pNum >= bracketEnd || *pNum != ',') {
+                                    arrayOk = FALSE;
+                                    break;
+                                }
+                                pNum++;
+                            }
+                            else {
+                                if (pNum != bracketEnd) {
+                                    arrayOk = FALSE;
+                                    break;
+                                }
+                            }
                         }
-                        if (index >= count) {
-                            arrayOk = FALSE;
+                        if (!arrayOk || index != count) {
+                            ExFreePoolWithTag(image, 'DImg');
+                            parseError = TRUE;
                             break;
                         }
-                        image[index++] = value;
-                        while (pNum < bracketEnd && (*pNum == ' ' || *pNum == '\t')) pNum++;
-                        if (index < count) {
-                            if (pNum >= bracketEnd || *pNum != ',') {
-                                arrayOk = FALSE;
-                                break;
-                            }
-                            pNum++;
+                        CHAR* paramStart = bracketEnd + 1;
+                        while (*paramStart == ' ' || *paramStart == '\t') paramStart++;
+                        ULONG64 imgBgColor = 0;
+                        ULONG imgX = 0, imgY = 0, imgW = 0, imgH = 0;
+                        ULONG imgClearScreen = 0;
+                        int converted = sscanf_s(paramStart, "%llx %x %x %x %x %u", &imgBgColor, &imgX, &imgY, &imgW, &imgH, &imgClearScreen);
+                        if (converted != 6) {
+                            ExFreePoolWithTag(image, 'DImg');
+                            parseError = TRUE;
+                            break;
                         }
-                        else {
-                            if (pNum != bracketEnd) {
-                                arrayOk = FALSE;
-                                break;
-                            }
+                        ULONG* imgCopy = (ULONG*)ExAllocatePoolWithTag(NonPagedPool, count * sizeof(ULONG), 'ImgC');
+                        if (!imgCopy) {
+                            ExFreePoolWithTag(image, 'DImg');
+                            return STATUS_INSUFFICIENT_RESOURCES;
                         }
-                    }
-                    if (!arrayOk || index != count) {
+                        RtlCopyMemory(imgCopy, image, count * sizeof(ULONG));
                         ExFreePoolWithTag(image, 'DImg');
-                        parseError = TRUE;
-                        break;
+                        node->ImageOp.ImageData = imgCopy;
+                        node->ImageOp.Count = count;
+                        node->ImageOp.BgColor = imgBgColor;
+                        node->ImageOp.X = imgX;
+                        node->ImageOp.Y = imgY;
+                        node->ImageOp.W = imgW;
+                        node->ImageOp.H = imgH;
+                        node->ImageOp.ClearScreen = (BOOLEAN)imgClearScreen;
+                        cmd = paramStart;
+                        while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
+                        if (*cmd == ',') cmd++;
+                        continue;
                     }
-                    CHAR* paramStart = bracketEnd + 1;
-                    while (*paramStart == ' ' || *paramStart == '\t') paramStart++;
-                    ULONG64 imgBgColor = 0;
-                    ULONG imgX = 0, imgY = 0, imgW = 0, imgH = 0;
-                    ULONG imgClearScreen = 0;
-                    int converted = sscanf_s(paramStart, "%llx %x %x %x %x %u", &imgBgColor, &imgX, &imgY, &imgW, &imgH, &imgClearScreen);
-                    if (converted != 6) {
-                        ExFreePoolWithTag(image, 'DImg');
-                        parseError = TRUE;
-                        break;
-                    }
-                    ULONG* imgCopy = (ULONG*)ExAllocatePoolWithTag(NonPagedPool, count * sizeof(ULONG), 'ImgC');
-                    if (!imgCopy) {
-                        ExFreePoolWithTag(image, 'DImg');
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                    RtlCopyMemory(imgCopy, image, count * sizeof(ULONG));
-                    ExFreePoolWithTag(image, 'DImg');
-                    node->ImageOp.ImageData = imgCopy;
-                    node->ImageOp.Count = count;
-                    node->ImageOp.BgColor = imgBgColor;
-                    node->ImageOp.X = imgX;
-                    node->ImageOp.Y = imgY;
-                    node->ImageOp.W = imgW;
-                    node->ImageOp.H = imgH;
-                    node->ImageOp.ClearScreen = (BOOLEAN)imgClearScreen;
-                    cmd = paramStart;
-                    while (*cmd && *cmd != ',' && *cmd != '}') cmd++;
-                    if (*cmd == ',') cmd++;
-                    continue;
+                    parseError = TRUE;
+                    break;
                 }
-                parseError = TRUE;
-                break;
-            }
-            if (parseError || !cmd || *cmd != '}') {
-                while (!IsListEmpty(&opListHead)) {
-                    PLIST_ENTRY entry = RemoveHeadList(&opListHead);
-                    struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
-                    if (node->Type == 1) if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
-                    else if (node->Type == 2) if (node->ImageOp.ImageData) ExFreePoolWithTag(node->ImageOp.ImageData, 'ImgC');
-                    ExFreePoolWithTag(node, 'OpNd');
+                if (parseError || !cmd || *cmd != '}') {
+                    while (!IsListEmpty(&opListHead)) {
+                        PLIST_ENTRY entry = RemoveHeadList(&opListHead);
+                        struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
+                        if (node->Type == 1) if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
+                        else if (node->Type == 2) if (node->ImageOp.ImageData) ExFreePoolWithTag(node->ImageOp.ImageData, 'ImgC');
+                        ExFreePoolWithTag(node, 'OpNd');
+                    }
+                    return STATUS_INVALID_PARAMETER;
                 }
-                return STATUS_INVALID_PARAMETER;
-            }
-            if (!loop) {
-                PLIST_ENTRY entry;
-                for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
-                    struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
-                    if (node->Type == 1) {
-                        if (node->StringOp.IsWin7) {
-                            CHAR* ansi = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strlen(node->StringOp.Str) + 1, 'DSpA');
-                            if (ansi) {
-                                RtlCopyMemory(ansi, node->StringOp.Str, strlen(node->StringOp.Str) + 1);
-                                VGAString = (UCHAR*)ansi;
-                                VGABackColor = node->StringOp.Win7BackColor;
-                                VGAForeColor = node->StringOp.Win7ForeColor;
-                                VGABlink = node->StringOp.Win7Blink;
-                                VGA80x25 = node->StringOp.Win7Vga80x25;
-                                VGARainbow = node->StringOp.Win7Rainbow;
-                                KeIpiGenericCall(Disable, 0);
-                                InbvAcquireDisplayOwnership();
-                                KeIpiGenericCall(Display, 0);
-                                ExFreePoolWithTag(VGAString, 'DSpA');
-                                VGAString = NULL;
-                            }
-                        }
-                        else {
+                if (!loop) {
+                    PLIST_ENTRY entry;
+                    for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
+                        struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
+                        if (node->Type == 1) {
                             CHAR* ansi = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strlen(node->StringOp.Str) + 1, 'DSpA');
                             if (ansi) {
                                 RtlCopyMemory(ansi, node->StringOp.Str, strlen(node->StringOp.Str) + 1);
@@ -2941,72 +3973,6 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                                     ExFreePoolWithTag(wstr, 'DSpW');
                                 }
                                 ExFreePoolWithTag(ansi, 'DSpA');
-                            }
-                        }
-                    }
-                    else if (node->Type == 2) {
-                        ULONG* imgCopy = (ULONG*)ExAllocatePoolWithTag(NonPagedPool, node->ImageOp.Count * sizeof(ULONG), 'ImgD');
-                        if (imgCopy) {
-                            RtlCopyMemory(imgCopy, node->ImageOp.ImageData, node->ImageOp.Count * sizeof(ULONG));
-                            DisplayImage(imgCopy, node->ImageOp.BgColor, node->ImageOp.X, node->ImageOp.Y, node->ImageOp.W, node->ImageOp.H, node->ImageOp.ClearScreen);
-                            ExFreePoolWithTag(imgCopy, 'ImgD');
-                        }
-                    }
-                    else if (node->Type == 3) {
-                        ULONGLONG stallUs = node->SleepOp.Milliseconds * 1000;
-                        if (stallUs > 0xFFFFFFFFULL) stallUs = 0xFFFFFFFFULL;
-                        KeStallExecutionProcessor((ULONG)stallUs);
-                    }
-                }
-                while (!IsListEmpty(&opListHead)) {
-                    PLIST_ENTRY entry = RemoveHeadList(&opListHead);
-                    struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
-                    if (node->Type == 1) {
-                        if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
-                    }
-                    else if (node->Type == 2) {
-                        if (node->ImageOp.ImageData) ExFreePoolWithTag(node->ImageOp.ImageData, 'ImgC');
-                    }
-                    ExFreePoolWithTag(node, 'OpNd');
-                }
-                if (!Paused) KeIpiGenericCall(Disable, 0);
-                if (!Paused) KeIpiGenericCall(Freeze, 0);
-            }
-            else {
-                while (TRUE) {
-                    PLIST_ENTRY entry;
-                    for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
-                        struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
-                        if (node->Type == 1) {
-                            if (node->StringOp.IsWin7) {
-                                CHAR* ansi = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strlen(node->StringOp.Str) + 1, 'DSpA');
-                                if (ansi) {
-                                    RtlCopyMemory(ansi, node->StringOp.Str, strlen(node->StringOp.Str) + 1);
-                                    VGAString = (UCHAR*)ansi;
-                                    VGABackColor = node->StringOp.Win7BackColor;
-                                    VGAForeColor = node->StringOp.Win7ForeColor;
-                                    VGABlink = node->StringOp.Win7Blink;
-                                    VGA80x25 = node->StringOp.Win7Vga80x25;
-                                    VGARainbow = node->StringOp.Win7Rainbow;
-                                    KeIpiGenericCall(Disable, 0);
-                                    KeIpiGenericCall(Display, 0);
-                                    ExFreePoolWithTag(VGAString, 'DSpA');
-                                    VGAString = NULL;
-                                }
-                            }
-                            else {
-                                CHAR* ansi = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strlen(node->StringOp.Str) + 1, 'DSpA');
-                                if (ansi) {
-                                    RtlCopyMemory(ansi, node->StringOp.Str, strlen(node->StringOp.Str) + 1);
-                                    ULONG srcLen = (ULONG)strlen(ansi);
-                                    PWCHAR wstr = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, (srcLen + 1) * sizeof(WCHAR), 'DSpW');
-                                    if (wstr) {
-                                        ULONG wlen = UTF8ToUTF16(ansi, srcLen, wstr, srcLen + 1);
-                                        if (wlen != (ULONG)-1) DisplayString(wstr, node->StringOp.TextSize, node->StringOp.TbackColor, node->StringOp.TforeColor, node->StringOp.BgColor, node->StringOp.X, node->StringOp.Y, node->StringOp.ClearScreen);
-                                        ExFreePoolWithTag(wstr, 'DSpW');
-                                    }
-                                    ExFreePoolWithTag(ansi, 'DSpA');
-                                }
                             }
                         }
                         else if (node->Type == 2) {
@@ -3021,6 +3987,56 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                             ULONGLONG stallUs = node->SleepOp.Milliseconds * 1000;
                             if (stallUs > 0xFFFFFFFFULL) stallUs = 0xFFFFFFFFULL;
                             KeStallExecutionProcessor((ULONG)stallUs);
+                        }
+                    }
+                    while (!IsListEmpty(&opListHead)) {
+                        PLIST_ENTRY entry = RemoveHeadList(&opListHead);
+                        struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
+                        if (node->Type == 1) {
+                            if (node->StringOp.Str) ExFreePoolWithTag(node->StringOp.Str, 'DSpA');
+                        }
+                        else if (node->Type == 2) {
+                            if (node->ImageOp.ImageData) ExFreePoolWithTag(node->ImageOp.ImageData, 'ImgC');
+                        }
+                        ExFreePoolWithTag(node, 'OpNd');
+                    }
+                    if (!Paused) {
+                        KeIpiGenericCall(Disable, 0);
+                        KeIpiGenericCall(Freeze, HIGH_LEVEL);
+                    }
+                }
+                else {
+                    while (TRUE) {
+                        PLIST_ENTRY entry;
+                        for (entry = opListHead.Flink; entry != &opListHead; entry = entry->Flink) {
+                            struct _OP_NODE* node = CONTAINING_RECORD(entry, struct _OP_NODE, ListEntry);
+                            if (node->Type == 1) {
+                                CHAR* ansi = (CHAR*)ExAllocatePoolWithTag(NonPagedPool, strlen(node->StringOp.Str) + 1, 'DSpA');
+                                if (ansi) {
+                                    RtlCopyMemory(ansi, node->StringOp.Str, strlen(node->StringOp.Str) + 1);
+                                    ULONG srcLen = (ULONG)strlen(ansi);
+                                    PWCHAR wstr = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, (srcLen + 1) * sizeof(WCHAR), 'DSpW');
+                                    if (wstr) {
+                                        ULONG wlen = UTF8ToUTF16(ansi, srcLen, wstr, srcLen + 1);
+                                        if (wlen != (ULONG)-1) DisplayString(wstr, node->StringOp.TextSize, node->StringOp.TbackColor, node->StringOp.TforeColor, node->StringOp.BgColor, node->StringOp.X, node->StringOp.Y, node->StringOp.ClearScreen);
+                                        ExFreePoolWithTag(wstr, 'DSpW');
+                                    }
+                                    ExFreePoolWithTag(ansi, 'DSpA');
+                                }
+                            }
+                            else if (node->Type == 2) {
+                                ULONG* imgCopy = (ULONG*)ExAllocatePoolWithTag(NonPagedPool, node->ImageOp.Count * sizeof(ULONG), 'ImgD');
+                                if (imgCopy) {
+                                    RtlCopyMemory(imgCopy, node->ImageOp.ImageData, node->ImageOp.Count * sizeof(ULONG));
+                                    DisplayImage(imgCopy, node->ImageOp.BgColor, node->ImageOp.X, node->ImageOp.Y, node->ImageOp.W, node->ImageOp.H, node->ImageOp.ClearScreen);
+                                    ExFreePoolWithTag(imgCopy, 'ImgD');
+                                }
+                            }
+                            else if (node->Type == 3) {
+                                ULONGLONG stallUs = node->SleepOp.Milliseconds * 1000;
+                                if (stallUs > 0xFFFFFFFFULL) stallUs = 0xFFFFFFFFULL;
+                                KeStallExecutionProcessor((ULONG)stallUs);
+                            }
                         }
                     }
                 }
@@ -3046,7 +4062,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             if (g_WhatFailedCallAddress && g_WhatFailedCallInstruction) WriteMemory(g_WhatFailedCallAddress, g_WhatFailedCallInstruction, 5);
             if (Paused) Thread(0);
             HANDLE hThread = NULL;
-            PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, nullptr, nullptr, nullptr, Thread, nullptr);
+            PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, Thread, NULL);
         }
         else if (p[0] == 'Q' && p[1] == 'R' && p[2] == ' ') { //QrCode
             NTSTATUS status = STATUS_SUCCESS;
@@ -3243,8 +4259,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
         }
         else if (p[0] == 'B' && p[1] == 'C') { //BugCheck
-            if (winver == WIN_7) KeBugCheck(0x0000000000114514);
-            else KeBugCheckEx(0x0000000000000001, 0x00000E2700000000, 0x0000000000000100, 0xFFFFD80F92CE1000, 0xFFFFF8005FE7D180);
+            KeBugCheck(0);
         }
         else if (p[0] == 'F' && p[1] == 'H') { //Flush
             WCHAR buffer[7] = { L'\\', L'?', L'?', L'\\', L'C', L':', L'\0' };
@@ -3322,6 +4337,38 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
     ExFreePool(g_LogBuf);
 
 }
+NTSTATUS CheckBuffer(PCHAR Buffer, PDRIVER_OBJECT DriverObject) {
+    PCHAR cursor = Buffer;
+    PCHAR lineEnd;
+    ULONG zeroScanIndex;
+    ULONG zeroRunLength;
+    ULONG lineIndex;
+    ULONG nameIndex;
+    CHAR functionName[32];
+    while (cursor && *cursor)
+    {
+        for (lineEnd = cursor; *lineEnd && *lineEnd != '\n'; lineEnd++);
+        for (zeroScanIndex = 0; zeroScanIndex + 16 <= (ULONG)(lineEnd - cursor); zeroScanIndex++) {
+            if (cursor[zeroScanIndex] == '0')
+            {
+                for (zeroRunLength = 1; zeroRunLength < 16 && cursor[zeroScanIndex + zeroRunLength] == '0'; zeroRunLength++);
+                if (zeroRunLength == 16) break;
+            }
+        }
+        if (zeroScanIndex + 16 <= (ULONG)(lineEnd - cursor) && !((*cursor == '*' && winver < 5) || (*cursor == '#' && winver < 3) || (*cursor == '&'))) {
+            for (lineIndex = 0; lineIndex < (ULONG)(lineEnd - cursor) && (cursor[lineIndex] == ' ' || cursor[lineIndex] == '\t'); lineIndex++);
+            for (nameIndex = 0; lineIndex < (ULONG)(lineEnd - cursor) && cursor[lineIndex] != ':' && nameIndex < 31; nameIndex++) {
+                functionName[nameIndex] = cursor[lineIndex++];
+            }
+            functionName[nameIndex] = 0;
+            LogPrintf(77, 0, "*** ERROR: %s Not Found! ***\n", functionName);
+            DriverUnload(DriverObject);
+            return 0xC0000225;
+        }
+        cursor = *lineEnd ? lineEnd + 1 : lineEnd;
+    }
+    return 0;
+}
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
     g_LogBuf = (CHAR*)ExAllocatePool(NonPagedPool, g_LogBufSize);
@@ -3335,7 +4382,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     {
         if (status == STATUS_OBJECT_NAME_COLLISION) {
             LogPrintf(77, 0, "Driver Already Loaded, Unloading...\n");
-            return STATUS_ALREADY_COMPLETE + 0xC0000000;
+            return 0xC00000FF;
         }
         LogPrintf(77, 0, "IoCreateDevice Failed: 0x%08X\n", status);
         return status;
@@ -3345,17 +4392,15 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     WindowsUBR = GetWindowsUBR();
     winver = DetectWindowsVersion();
     LogPrintf(77, 0, "\nWindows Version: %d\n\nUBR: %d\n\n", winver, WindowsUBR);
-    status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\nBgpGxDrawRectangle: 0x%p\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered(), FindBgpGxDrawRectangle());
-    if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA Failed\n"); return status; }
-    status = RtlStringCchPrintfA(buf2, RTL_NUMBER_OF(buf2), "KiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\n\nVariables:\n\n*FeatureEnabledBsodRejuvenation: 0x%p\nBcpCursor: 0x%p\n#BgInternal_0xF8: 0x%p\nKeActiveProcessors: 0x%p\nKiBugCheckDriver: 0x%p\n\n", FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindFeatureEnabledBsodRejuvenation(), FindBcpCursor(), FindBgInternal_0xF8(), FindKeActiveProcessors(), FindKiBugCheckDriver());
-    if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA Failed\n"); return status; }
+    status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\nBcpDisplayErrorInformationModernized: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBcpDisplayErrorInformationModernized(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered());
+    if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_1 Failed\n"); return status; }
+    status = RtlStringCchPrintfA(buf2, RTL_NUMBER_OF(buf2), "&VidDisplayString: 0x%p\nBgpGxDrawRectangle: 0x%p\nKiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\n\nVariables:\n\n*FeatureEnabledBsodRejuvenation: 0x%p\nBcpCursor: 0x%p\n&curr_x: 0x%p\n&curr_y: 0x%p\n#BgInternal_0xF8: 0x%p\nKeActiveProcessors: 0x%p\nKiBugCheckDriver: 0x%p\n\n", FindVidDisplayString(), FindBgpGxDrawRectangle(), FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindFeatureEnabledBsodRejuvenation(), FindBcpCursor(), Findcurr_xy(TRUE), Findcurr_xy(FALSE), FindBgInternal_0xF8(), FindKeActiveProcessors(), FindKiBugCheckDriver());
+    if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_2 Failed\n"); return status; }
     LogPrintf(77, 0, "%s", buf1);
     LogPrintf(77, 0, "%s", buf2);
     if (winver > WIN_7) {
-#define CHECK_BUFFER(B)do{PCHAR a=B,p;ULONG i,j;CHAR n[32];while(a&&*a){for(p=a;*p&&*p-10;p++);for(i=0;i+16<=p-a;i++)if(a[i]==48){for(j=1;j<16&&a[i+j]==48;j++);if(j==16)break;}if(i+16<=p-a&&!((*a==42&&winver<5)||(*a==35&&winver<3))){for(i=0;i<p-a&&(a[i]==32||a[i]==9);i++);for(j=0;i<p-a&&a[i]!=58&&j<31;j++)n[j]=a[i++];n[j]=0;LogPrintf(77,0,"*** ERROR: %s Not Found! ***\n",n);DriverUnload(DriverObject);return 0xC0000225;}a=*p?p+1:p;}}while(0)
-        CHECK_BUFFER(buf1);
-        CHECK_BUFFER(buf2);
-#undef CHECK_BUFFER
+        CheckBuffer(buf1, DriverObject);
+        CheckBuffer(buf2, DriverObject);
     }
     g_BgpClearScreen = FindBgpClearScreen();
     g_BgpTxtDisplayCharacter = FindBgpTxtDisplayCharacter();
@@ -3363,6 +4408,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     g_BcpDisplayCriticalStringCentered = FindBcpDisplayCriticalStringCentered();
     g_BgpGxDrawRectangle = FindBgpGxDrawRectangle();
     g_BcpDisplayErrorInformationModernized = FindBcpDisplayErrorInformationModernized();
+    g_VidDisplayString = FindVidDisplayString();
     BgInternal_0xF8 = FindBgInternal_0xF8();
     BackupOriginalGP_RECT_DESC();
     PHYSICAL_ADDRESS physAddr;
