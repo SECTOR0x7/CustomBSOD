@@ -6965,7 +6965,7 @@ namespace BsodController
             _bg3 = new NumericField("背景右", 639, 639) { Location = new Point(335, 208) };
             _bg4 = new NumericField("背景下", 479, 479) { Location = new Point(475, 208) };
             _bgColor = new Win7ColorSelector("背景颜色", 0x4) { Location = new Point(55, 276) };
-            _clear = Ui.CheckBox("绘制前清屏", true);
+            _clear = Ui.CheckBox("绘制前清屏", false);
             _clear.Location = new Point(335, 298);
             _clear.CheckedChanged += delegate { RaiseRgbModeChanged(); };
             Controls.Add(_clear);
