@@ -101,6 +101,7 @@ BOOLEAN VGARainbow = FALSE;
 BOOLEAN Disabled = FALSE;
 BOOLEAN Froze = FALSE;
 BOOLEAN Paused = FALSE;
+KIRQL tmp;
 GP_RECT_DESC OriginalSrc = { 0, 0, 0, 0, 0, 0, NULL };
 static BOOLEAN g_RCListInit = FALSE;
 static KBUGCHECK_REASON_CALLBACK_RECORD g_RCRecord;
@@ -117,8 +118,8 @@ extern "C" NTKERNELAPI VOID NTAPI InbvInstallDisplayStringFilter(VOID(NTAPI* Dis
 extern "C" NTKERNELAPI BOOLEAN NTAPI InbvEnableDisplayString(BOOLEAN Enable);
 extern "C" NTKERNELAPI VOID NTAPI InbvSetScrollRegion(ULONG Left, ULONG Top, ULONG Right, ULONG Bottom);
 extern "C" NTKERNELAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID* BaseOfImage);
-typedef USHORT(NTAPI* _KeCopyAffinityEx)(LONG64 Destination, USHORT* Source);
-typedef ULONG(NTAPI* _KeRemoveProcessorAffinityEx)(USHORT Affinity, int ProcessorNumber);
+typedef USHORT(NTAPI* _KeCopyAffinityEx)(VOID* Destination, const USHORT* Source);
+typedef ULONG(NTAPI* _KeRemoveProcessorAffinityEx)(VOID* Affinity, ULONG ProcessorNumber);
 typedef ULONG(NTAPI* _KeGetCurrentProcessorNumberEx)(PPROCESSOR_NUMBER ProcNumber);
 _KeCopyAffinityEx KeCopyAffinityEx = NULL;
 _KeRemoveProcessorAffinityEx KeRemoveProcessorAffinityEx = NULL;
@@ -157,7 +158,15 @@ static VOID LogPrintf(ULONG Component, ULONG Level, const CHAR* Format, ...) {
             size = (size > 16777216 / 2) ? 16777216 : size * 2;
         }
     }
-    DbgPrintEx(Component, Level, "%s", pText);
+    size_t _n = 0;
+    RtlStringCchLengthA(pText, textCch, &_n);
+    const CHAR* _p = pText;
+    while (_n > 0) {
+        size_t _c = (_n > 256) ? 256 : _n;
+        DbgPrintEx(Component, Level, "%.*s", (int)_c, _p);
+        _p += _c;
+        _n -= _c;
+    }
     size_t length = 0;
     RtlStringCchLengthA(pText, textCch, &length);
     if (length == 0) {
@@ -628,6 +637,16 @@ PVOID FindBcpDisplayErrorInformationModernized() {
     UCHAR pattern3[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC8, 0x48, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x20, 0x44, 0x8B, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x45, 0x88, 0x4C, 0x8B, 0xAD, 0xA0, 0x00, 0x00, 0x00, 0x0F, 0x57, 0xC0, 0x33, 0xDB, 0x48, 0x89, 0x44, 0x24, 0x78, 0x0F, 0x11, 0x44, 0x24, 0x40, 0xB8, 0x00, 0x04, 0x00, 0x00, 0x44, 0x8B, 0xFA, 0xF2, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x44, 0x24, 0x20, 0x8D, 0x7B, 0x12, 0x0F, 0x57, 0xC0, 0x4C, 0x63, 0xF1, 0x0F, 0x11, 0x44, 0x24, 0x30, 0x66, 0x89, 0x44, 0x24, 0x32, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xF1, 0x48, 0x89, 0x44, 0x24, 0x38, 0x4C, 0x89, 0x45, 0x80, 0x48, 0x89, 0x5C, 0x24, 0x54, 0x89, 0x5C, 0x24, 0x64, 0x44, 0x89, 0x64, 0x24, 0x28, 0x89, 0x5C, 0x24, 0x74, 0x66, 0x89, 0x7C, 0x24, 0x72, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00 };
     return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), pattern3, sizeof(pattern3), NULL);
 }
+PVOID FindKiIpiSendPacket() {
+    UCHAR pattern[] = { 0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x8B, 0xD1, 0x65, 0x48, 0x8B, 0x0C, 0x25, 0x20, 0x00, 0x00, 0x00, 0x49, 0x89, 0x43, 0xE0, 0x48, 0x8B, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0x4D, 0x89, 0x4B, 0xD8, 0x4D, 0x89, 0x43, 0xF0, 0x4C, 0x8B, 0xC2, 0x49, 0xC7, 0x43, 0xD0, 0x06, 0x00, 0x00, 0x00, 0x49, 0x83, 0x63, 0xC8, 0x00, 0x4D, 0x8D, 0x4B, 0xD8, 0x41, 0x8B, 0xD2, 0x49, 0x89, 0x43, 0xE8, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x58, 0xC3 };
+    UCHAR pattern2[] = { 0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x8B, 0xD1, 0x65, 0x48, 0x8B, 0x0C, 0x25, 0x20, 0x00, 0x00, 0x00, 0x49, 0x89, 0x43, 0xE0, 0x48, 0x8B, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0x4D, 0x89, 0x43, 0xF0, 0x4C, 0x8B, 0xC2, 0x4D, 0x89, 0x4B, 0xD8, 0x41, 0x8B, 0xD2, 0x4D, 0x8D, 0x4B, 0xD8, 0x49, 0x89, 0x43, 0xE8, 0x49, 0xC7, 0x43, 0xC8, 0x05, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x58, 0xC3 };
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), NULL);
+}
+PVOID FindKiIpiGenericCallTarget() {
+    UCHAR pattern[] = { 0xF0, 0x41, 0xFF, 0x09, 0x41, 0x8B, 0x01, 0x74, 0x00, 0xF3, 0x90, 0x41, 0x8B, 0x01, 0x85, 0xC0, 0x75, 0x00, 0x49, 0x8B, 0xC8, 0x48, 0xFF, 0xE2 };
+    UCHAR pattern2[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x83, 0x64, 0x24, 0x58, 0x00, 0x49, 0x8B, 0xD9, 0xF0, 0x41, 0xFF, 0x09, 0x49, 0x8B, 0xF8, 0x48, 0x8B, 0xF2, 0x8B, 0x03, 0x85, 0xC0, 0x74, 0x00, 0x8B, 0x05, 0x2E, 0x75, 0x95, 0x00, 0x85, 0xC0, 0x75, 0x00, 0x8B, 0x05, 0x24, 0x73, 0x95, 0x00, 0xA8, 0x20, 0x75, 0x00 };
+    return FindFunction(pattern, sizeof(pattern), pattern2, sizeof(pattern2), NULL);
+}
 PVOID FindFeatureEnabledBsodRejuvenation() {
     PVOID CmpInstructionAddress = FindKiDisplayBlueScreen();
     if (CmpInstructionAddress == NULL) return NULL;
@@ -977,46 +996,120 @@ PVOID Findcurr_xy(BOOLEAN x) {
     ULONG_PTR targetAddress = rip + instructionLength + disp32;
     return (PVOID)targetAddress;
 }
-ULONG_PTR Freeze(ULONG_PTR IRQL) {
+PVOID FindKiReverseStallIpiLock() {
+    PVOID InstructionAddress = KeIpiGenericCall;
+    if (InstructionAddress == NULL) return NULL;
+    ULONG Offset = 0;
+    if (winver == WIN_8) Offset = 0x4D;
+    else if (winver == WIN_10) Offset = 0xFE;
+    else return NULL;
+    InstructionAddress = (PVOID)((ULONG_PTR)InstructionAddress + Offset);
+    PUCHAR code = (PUCHAR)InstructionAddress;
+    ULONG_PTR rip = (ULONG_PTR)InstructionAddress;
+    SIZE_T prefix = 0;
+    UCHAR rex = 0;
+    for (;;) {
+        UCHAR b = 0;
+        __try { b = code[prefix]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+        if (b == 0xF0) { prefix++; continue; }
+        if (b >= 0x40 && b <= 0x4F) { rex = b; prefix++; continue; }
+        break;
+    }
+    UCHAR op1 = 0;
+    __try { op1 = code[prefix]; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+    UCHAR modrm = 0;
+    SIZE_T dispOffset = 0;
+    SIZE_T instructionLength = 0;
+    if (op1 == 0x8D) {
+        __try { modrm = code[prefix + 1]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+        UCHAR mod = (modrm >> 6) & 0x3;
+        UCHAR reg = (modrm >> 3) & 0x7;
+        UCHAR rm = modrm & 0x7;
+        UCHAR rexR = (rex >> 2) & 1;
+        UCHAR actualReg = (rexR << 3) | reg;
+        if (mod != 0 || rm != 5) return NULL;
+        if (actualReg != 1) return NULL;
+        dispOffset = prefix + 2;
+        instructionLength = prefix + 6;
+    }
+    else if (op1 == 0x0F) {
+        UCHAR op2 = 0;
+        __try { op2 = code[prefix + 1]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+        if (op2 != 0xBA) return NULL;
+        __try { modrm = code[prefix + 2]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+        UCHAR mod = (modrm >> 6) & 0x3;
+        UCHAR reg = (modrm >> 3) & 0x7;
+        UCHAR rm = modrm & 0x7;
+        if (mod != 0 || rm != 5) return NULL;
+        if (reg != 5) return NULL;
+        dispOffset = prefix + 3;
+        instructionLength = prefix + 8;
+    }
+    else return NULL;
+    LONG disp32 = 0;
+    __try { disp32 = *(PLONG)(code + dispOffset); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+    ULONG_PTR targetAddress = rip + instructionLength + disp32;
+    return (PVOID)targetAddress;
+}
+ULONG_PTR Freeze(ULONG_PTR CpuNumber) {
     if (Paused || Froze) return 0;
-    __writecr8(IRQL);
     UCHAR freeze[] = { 0xFA, 0xEB, 0xFE };
-#if NTDDI_VERSION >= 0x06010000
-    PVOID execMem = ExAllocatePool(NonPagedPoolExecute, 3);
-#else
     PVOID execMem = ExAllocatePool(NonPagedPool, 3);
-#endif
-    RtlCopyMemory(execMem, freeze, 5);
+    RtlCopyMemory(execMem, freeze, 3);
+    KeRaiseIrql(HIGH_LEVEL, &tmp);
     ((void(*)())execMem)();
     return 0;
 }
 ULONG_PTR Disable(ULONG_PTR IRQL) {
     if (Paused || Disabled) return 0;
-#if NTDDI_VERSION >= 0x06010000
-    _disable();
-#else
     UCHAR cli[] = { 0xFA, 0xC3 };
     PVOID execMem = ExAllocatePool(NonPagedPool, 2);
     RtlCopyMemory(execMem, cli, 2);
     ((void(*)())execMem)();
-#endif
-    __writecr8(IRQL);
+    ExFreePool(execMem);
+    KeRaiseIrql(IRQL, &tmp);
     UCHAR hlt[] = { 0xFA, 0xF4, 0xEB, 0xFC, 0xC3 };
     WriteMemory(KeBugCheckEx, hlt, 5);
     return 0;
 }
+VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg) {
+    *Counter = KeQueryActiveProcessorCount(NULL);
+    if (winver == WIN_8) *Counter -= 1;
+    KeRaiseIrql(12, &tmp);
+    if (winver == WIN_8) {
+        PKSPIN_LOCK lock = (PKSPIN_LOCK)FindKiReverseStallIpiLock();
+        while (_interlockedbittestandset64((volatile long long*)lock, 0)) YieldProcessor();
+        ((NTSTATUS(NTAPI*)(ULONG_PTR, ULONG, PVOID, PVOID, PVOID, PVOID))FindKiIpiSendPacket())(1, 0, FindKiIpiGenericCallTarget(), WorkerFn, WorkerArg, (PVOID)Counter);
+        _InterlockedAnd64((volatile long long*)lock, ~(long long)1);
+        KeLowerIrql(tmp);
+    }
+    KeAcquireSpinLockAtDpcLevel((PKSPIN_LOCK)FindKiReverseStallIpiLock());
+    ((NTSTATUS(NTAPI*)(ULONG_PTR, ULONG, PVOID, PVOID, PVOID, PVOID))FindKiIpiSendPacket())(1, 0, FindKiIpiGenericCallTarget(), WorkerFn, WorkerArg, (PVOID)Counter);
+    KeReleaseSpinLockFromDpcLevel((PKSPIN_LOCK)FindKiReverseStallIpiLock());
+    KeLowerIrql(tmp);
+}
 VOID PauseCPU() {
     if (Paused) return;
     if (winver > WIN_7) {
-        KeIpiGenericCall(Disable, HIGH_LEVEL);
-        ((VOID(*)(LONGLONG))FindKiSetDebuggerOwner())((LONGLONG)KeGetPcr()->CurrentPrcb);
+        ((VOID(*)(LONGLONG))FindKiSetDebuggerOwner())((LONG64)KeGetPcr()->CurrentPrcb);
         UCHAR affinity[sizeof(KAFFINITY_EX) + 8];
         RtlZeroMemory(affinity, sizeof(KAFFINITY_EX));
         PVOID KeActiveProcessors = FindKeActiveProcessors();
-        KeCopyAffinityEx((LONG64)affinity, (USHORT*)KeActiveProcessors);
-        KeRemoveProcessorAffinityEx((USHORT)affinity, __KeGetCurrentProcessorNumberEx(NULL));
+        KeCopyAffinityEx(affinity, (USHORT*)KeActiveProcessors);
+        KeRemoveProcessorAffinityEx(affinity, __KeGetCurrentProcessorNumberEx(NULL));
+        KeIpiGenericCall(Disable, HIGH_LEVEL);
         ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
         KeStallExecutionProcessor(1000000);
+        volatile LONG* Counter = (volatile LONG*)ExAllocatePool(NonPagedPool, sizeof(LONG));
+        if (Counter == NULL) return;
+        *Counter = 0;
+        KeIpiGenericCallAsync(Counter, Freeze, NULL);
         InbvAcquireDisplayOwnership();
         Paused = TRUE;
     }
@@ -1065,21 +1158,13 @@ NTSTATUS InstallKeGetBugMessageTextHook(PVOID TargetFunction, PWCHAR NewString, 
     if (!NT_SUCCESS(status)) return status;
     SIZE_T strBytes = CharCount * sizeof(WCHAR);
     SIZE_T alignedBytes = (strBytes + 7) & ~7ull;
-#if NTDDI_VERSION >= 0x06010000
-    PWCHAR strBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, alignedBytes, 'grtS');
-#else
     PWCHAR strBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, alignedBytes, 'grtS');
-#endif
     if (!strBuf) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(strBuf, alignedBytes);
     RtlCopyMemory(strBuf, NewString, strBytes);
     const SIZE_T fixedSize = isWin11_27H2 ? 52 : 54;
     SIZE_T trampSize = fixedSize + alignedBytes;
-#if NTDDI_VERSION >= 0x06010000
-    PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, trampSize, 'pmrT');
-#else
     PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, trampSize, 'pmrT');
-#endif
     if (!tramp) {
         LogPrintf(77, 0, "ExAllocatePoolWithTag_1 (in InstallKeGetBugMessageTextHook) Failed!\n");
         ExFreePoolWithTag(strBuf, 'grtS');
@@ -1237,11 +1322,7 @@ NTSTATUS InstallBgpClearScreenHook(PVOID BgpClearScreenAddr, ULONG64 color)
     if (!BgpClearScreenAddr) return STATUS_INVALID_PARAMETER;
     if (g_BgpClearScreenHookInfo.Installed) { UninstallBgpClearScreenHook(); if (g_BgpClearScreenHookInfo.Installed) return STATUS_UNSUCCESSFUL; return InstallBgpClearScreenHook(BgpClearScreenAddr, color); }
     ULONG patchSize = winver > WIN_11_26H1 ? 18u : 15u;
-#if NTDDI_VERSION >= 0x06010000
-    PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, 64u, 'pCgB');
-#else
     PUCHAR tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, 64u, 'pCgB');
-#endif
     if (!tramp) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(tramp, 64u);
     PUCHAR origCopy = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, patchSize, 'OgnC');
@@ -1323,11 +1404,7 @@ NTSTATUS InstallBgpTxtDisplayCharacterHook(PVOID BgpTxtDisplayCharacterAddr, ULO
         patchSize = 19;
         originalInstrSize = 19;
     }
-#if NTDDI_VERSION >= 0x06010000
-    tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolExecute, 64u, 'cDgB');
-#else
     tramp = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, 64u, 'cDgB');
-#endif
     if (!tramp) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(tramp, 64u);
     PUCHAR origCopy = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, patchSize, 'OgnT');
@@ -1579,11 +1656,7 @@ NTSTATUS InstallBcpDisplayCriticalStringHook(PVOID BcpDisplayCriticalStringAddr,
     AllocationSize = TableOffset + (SIZE_T)BufferCount * sizeof(NTUNICODE_STRING) + totalStringBytes;
     SpaceOffset = (AllocationSize + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     AllocationSize = SpaceOffset + sizeof(NTUNICODE_STRING) + sizeof(WCHAR);
-#if NTDDI_VERSION >= 0x06010000
-    Block = (PUCHAR)ExAllocatePool(NonPagedPoolExecute, AllocationSize);
-#else
     Block = (PUCHAR)ExAllocatePool(NonPagedPool, AllocationSize);
-#endif
     if (!Block) return STATUS_INSUFFICIENT_RESOURCES;
     origCopy = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, PatchSize, 'OgnB');
     if (!origCopy) {
@@ -2553,11 +2626,7 @@ NTSTATUS InstallBgpFwDisplayBugCheckScreenHook(PVOID BgpFwDisplayBugCheckScreenA
     DataOffset = (sizeof(Trampoline) + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     PixelOffset = (DataOffset + sizeof(Snapshot) + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     AllocationSize = PixelOffset + OriginalSrc.Stride + sizeof(ULONG);
-#if NTDDI_VERSION >= 0x06010000
-    Block = (PUCHAR)ExAllocatePool(NonPagedPoolExecute, AllocationSize);
-#else
     Block = (PUCHAR)ExAllocatePool(NonPagedPool, AllocationSize);
-#endif
     if (!Block) { LogPrintf(77, 0, "ExAllocatePool_1 (in InstallBgpFwDisplayBugCheckScreenHook) Failed!\n"); return STATUS_INSUFFICIENT_RESOURCES; }
     RtlZeroMemory(Block, AllocationSize);
     StoredData = (PGP_RECT_DESC)(Block + DataOffset);
@@ -2642,11 +2711,7 @@ NTSTATUS InstallBcpDisplayErrorInformationModernizedHook(PVOID BcpDisplayErrorIn
     BufferBytes = (CharCount + 1) * sizeof(WCHAR);
     OriginalOffset = (TrampolineSize + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
     StringOffset = (OriginalOffset + sizeof(Patch) + sizeof(ULONG64) - 1) & ~(sizeof(ULONG64) - 1);
-#if NTDDI_VERSION >= 0x06010000
-    Block = (PUCHAR)ExAllocatePool(NonPagedPoolExecute, StringOffset + BufferBytes);
-#else
     Block = (PUCHAR)ExAllocatePool(NonPagedPool, StringOffset + BufferBytes);
-#endif
     if (!Block) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(Block, StringOffset + BufferBytes);
     StoredText = (PWSTR)(Block + StringOffset);
@@ -3190,7 +3255,7 @@ ULONG_PTR Display(ULONG_PTR) {
         WRITE_PORT_UCHAR((PUCHAR)0x3C0, 0x10);
         WRITE_PORT_UCHAR((PUCHAR)0x3C0, v);
     }
-    if (VGARainbow) { __writecr8(HIGH_LEVEL); for (UCHAR i = 0; ; i = i == 0xF ? i = 0 : ++i) WriteVGAVideoMemory(VGAString, i, 0xF - i, VGABlink); }
+    if (VGARainbow) { KeRaiseIrql(HIGH_LEVEL, &tmp); for (UCHAR i = 0; ; i = i == 0xF ? i = 0 : ++i) WriteVGAVideoMemory(VGAString, i, 0xF - i, VGABlink); }
     else WriteVGAVideoMemory(VGAString, VGABackColor, VGAForeColor, VGABlink);
     return 0;
 }
@@ -3609,7 +3674,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
             if (!Paused) {
                 KeIpiGenericCall(Disable, 0);
-                KeIpiGenericCall(Freeze, HIGH_LEVEL);
+                KeIpiGenericCall(Freeze, ULONG64_MAX);
             }
         }
         else if (p[0] == 'D' && p[1] == 'S' && p[2] == ' ') { //DisplayString & DisplayImage
@@ -4353,7 +4418,7 @@ NTSTATUS CheckBuffer(PCHAR Buffer, PDRIVER_OBJECT DriverObject) {
                 if (zeroRunLength == 16) break;
             }
         }
-        if (zeroScanIndex + 16 <= (ULONG)(lineEnd - cursor) && !((*cursor == '*' && winver < 5) || (*cursor == '#' && winver < 3) || (*cursor == '&'))) {
+        if (zeroScanIndex + 16 <= (ULONG)(lineEnd - cursor) && !((*cursor == '*' && winver <= WIN_11_24H2) || (*cursor == '#' && winver <= WIN_10) || (*cursor == '&'))) {
             for (lineIndex = 0; lineIndex < (ULONG)(lineEnd - cursor) && (cursor[lineIndex] == ' ' || cursor[lineIndex] == '\t'); lineIndex++);
             for (nameIndex = 0; lineIndex < (ULONG)(lineEnd - cursor) && cursor[lineIndex] != ':' && nameIndex < 31; nameIndex++) {
                 functionName[nameIndex] = cursor[lineIndex++];
@@ -4397,7 +4462,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     LogPrintf(77, 0, "\nWindows Version: %d\n\nUBR: %d\n\n", winver, WindowsUBR);
     status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\n*BcpDisplayErrorInformationModernized: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBcpDisplayErrorInformationModernized(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered());
     if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_1 Failed\n"); return status; }
-    status = RtlStringCchPrintfA(buf2, RTL_NUMBER_OF(buf2), "&VidDisplayString: 0x%p\nBgpGxDrawRectangle: 0x%p\nKiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\n\nVariables:\n\n*FeatureEnabledBsodRejuvenation: 0x%p\nBcpCursor: 0x%p\n&curr_x: 0x%p\n&curr_y: 0x%p\n#BgInternal_0xF8: 0x%p\nKeActiveProcessors: 0x%p\nKiBugCheckDriver: 0x%p\n\n", FindVidDisplayString(), FindBgpGxDrawRectangle(), FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindFeatureEnabledBsodRejuvenation(), FindBcpCursor(), Findcurr_xy(TRUE), Findcurr_xy(FALSE), FindBgInternal_0xF8(), FindKeActiveProcessors(), FindKiBugCheckDriver());
+    status = RtlStringCchPrintfA(buf2, RTL_NUMBER_OF(buf2), "&VidDisplayString: 0x%p\nBgpGxDrawRectangle: 0x%p\nKiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\nKiIpiSendPacket: 0x%p\nKiIpiGenericCallTarget: 0x%p\n\nVariables:\n\n*FeatureEnabledBsodRejuvenation: 0x%p\nBcpCursor: 0x%p\n&curr_x: 0x%p\n&curr_y: 0x%p\n#BgInternal_0xF8: 0x%p\nKeActiveProcessors: 0x%p\nKiBugCheckDriver: 0x%p\nKiReverseStallIpiLock: 0x%p\n\n", FindVidDisplayString(), FindBgpGxDrawRectangle(), FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindKiIpiSendPacket(), FindKiIpiGenericCallTarget(), FindFeatureEnabledBsodRejuvenation(), FindBcpCursor(), Findcurr_xy(TRUE), Findcurr_xy(FALSE), FindBgInternal_0xF8(), FindKeActiveProcessors(), FindKiBugCheckDriver(), FindKiReverseStallIpiLock());
     if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_2 Failed\n"); return status; }
     LogPrintf(77, 0, "%s", buf1);
     LogPrintf(77, 0, "%s", buf2);
