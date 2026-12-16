@@ -391,7 +391,6 @@ namespace BsodController
                 Environment.ExitCode = RunCli(cliIndex);
                 return;
             }
-
             Console.Title = "CustomBSOD Debug Window";
             _handler = Handler;
             SetConsoleCtrlHandler(_handler, true);
@@ -404,7 +403,7 @@ namespace BsodController
             Console.WriteLine("Initializing Driver...");
             uint status = LoadDriver();
             if (status == 0) Console.WriteLine("Successfully");
-            else Console.WriteLine("Failed");
+            else Console.Error.WriteLine("Failed to load the driver (NTSTATUS 0x{0:X8})", status);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
