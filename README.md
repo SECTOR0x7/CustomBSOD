@@ -1,7 +1,7 @@
 # CustomBSOD_v2
 
 A Windows kernel driver and companion user-mode application that allow you to fully customize the Blue Screen of Death (BSOD) display — change colors, modify text strings, and tailor the crash screen appearance across Windows 7 through Windows 11.
-### Official Website: **https://sector0x7.pages.dev**
+### Official Website: **https://sector0x7.pages.dev/CustomBSOD**
 
 # ⚠This program may be detected by **`PatchGuard`**!
 This program uses inline hook technology, which modifies the .text segment of ntoskrnl.
@@ -45,10 +45,11 @@ Once any abnormalities are detected, it will trigger a **blue screen**, even if 
 | **Change BSOD Texts** | Change the BSOD text ![](/../main/assets/cbt.png) |
 | **Modify QR code** | Modify the QR code to make it display your own image ![](/../main/assets/mqc.png) |
 | **Display strings** | Display your own strings on the screen ![](/../main/assets/ds.png) |
+| **Display strings (on Windows 7)** | The old style before the blue screen changed ![](/../main/assets/d7.png) |
 | **Display images**| Display your own images on the screen ![](/../main/assets/di.png) |
 | **Rainbow BSOD** | Use hooks or callback functions to implement a blue screen that constantly changes colors ![](/../main/assets/rb.gif) |
 | **VGA Mode Support** | Supports 80x25 and 80x50 modes in VGA text mode and supports blinking and rainbow mode (Windows 7 only) ![](/../main/assets/vga.gif) |
-| **BSOD Callbacks** | Use `KeRegisterBugCheckReasonCallback` to register a blue screen callback, perform inline hooking after the blue screen to bypass PatchGuard detection |
+| **BSOD Callbacks** | Use `KeRegisterBugCheckReasonCallback` to register a blue screen callback, perform inline hooking after the blue screen to bypass PatchGuard detection ![](/../main/assets/rc.png) |
 | **Manual BugCheck** | Trigger a controlled system crash for testing purposes |
 
 ## Supported Windows Versions
@@ -57,7 +58,7 @@ Once any abnormalities are detected, it will trigger a **blue screen**, even if 
 |-----------|-------------|--------|
 | Windows 7 | 6.1 | Supported |
 | Windows 8 / 8.1 | 6.2 – 6.3 | Supported |
-| Windows 10 | 19045+ | Supported |
+| Windows 10 | 19044+ | Supported |
 | Windows 11 | 26100+ | Supported |
 
 ## How It Works
@@ -75,11 +76,15 @@ Key functions discovered:
 - `BcpDisplayCriticalString` - This function is used to render text, such as ":("
 - `BcpDisplayCriticalStringCentered` - Just like `BcpDisplayCriticalString`, but it appeared after Microsoft changed the blue screen to a black screen in Windows 11
 - `BcpDisplayErrorInformationModernized` - The function is used to concatenate and display the termination code of the entire line (after blue screen changed to black screen)
-- `BgpClearScreen` - This function renders the background of the BSOD.
-- `BgpTxtDisplayCharacter` - This function is used to render **one** character on the BSOD.
+- `BgpClearScreen` - This function renders the background of the BSOD
+- `BgpTxtDisplayCharacter` - This function is used to render **one** character on the BSOD
 - `BgpGxDrawRectangle` - This function is used for writing to the `video memory`, it will eventually use `DpiSystemDisplayWrite`
 - `KiSendFreeze` - This function is used to freeze other CPUs that are not currently experiencing BSOD
-- `KiSetDebuggerOwner` - This function sets the current processor as the debugger owner.
+- `KiSetDebuggerOwner` - This function sets the current processor as the debugger owner
+- `VidDisplayString` - This function is used to render text on Windows 7
+- `KiIpiSendPacket` - The function calls `KiIpiSendRequest` to send an IPI
+- `KiIpiGenericCallTarget` - This function is used to synchronize CPUs and execute the callback
+- `KiIpiSendRequest` - This function is used to construct and send IPI packets to the target CPUs
 - `DpiSystemDisplayWrite` - **(Not used)** DpiSystemDisplayWrite is at a more fundamental level and is used for directly writing to the video memory. It's in `dxgkrnl.sys`, information related to `DpiSystemDisplayWrite`, visit https://github.com/WindowsKin/Bcp-Rendering-Engine-Usage-in-Windows-NT-Kernel-BSOD
 
 Function Call Graph:
@@ -91,14 +96,14 @@ The driver selects instructions by Windows version and decodes their RIP-relativ
 
 Key variables discovered:
 
-- `FeatureEnabledBsodRejuvenation` - Used by `KiDisplayBlueScreen`; `1` enables the centered Windows 11 layout, while `0` restores the Windows 10-style layout with `:(`.
+- `FeatureEnabledBsodRejuvenation` - Used by `KiDisplayBlueScreen`; `1` enables the centered Windows 11 layout, while `0` restores the Windows 10-style layout with `:(`
 - `BcpCursor` - Used by `BgpFwDisplayBugCheckScreen`; points to the cursor state `{ ULONG X, Y, Unknown; }` for text positioning. The third field remains unconfirmed; the following code guesses the layout of `BcpCursor`:
 
   ```c
   ULONG BcpCursor[] = { X, Y, winver >= WIN_11_25H2 ? (winver == WIN_11_26H1 ? Y : 0) : X };
   ```
 
-- `BgInternal+0xF8` - Used by `BgpFwDisplayBugCheckScreen`; stores the QR image descriptor pointer. Access it as a pointer-to-pointer using `*(PGP_RECT_DESC*)BgInternal_0xF8` to obtain a pointer to this structure:
+- `BgInternal(+0xF8)` - Used by `BgpFwDisplayBugCheckScreen`; stores the QR image descriptor pointer. Access it as a pointer-to-pointer using `*(PGP_RECT_DESC*)BgInternal_0xF8` to obtain a pointer to this structure:
 
   ```c
   typedef struct {
@@ -112,9 +117,9 @@ Key variables discovered:
   } GP_RECT_DESC, * PGP_RECT_DESC;
   ```
 
-- `KeActiveProcessors` - Used by `KeBugCheck2`; records active logical processors to identify which processors to freeze, excluding the processor handling the BugCheck.
-- `KiBugCheckDriver` - Used by `KiDisplayBlueScreen`; stores a `UNICODE_STRING` pointer containing the faulting driver name for the "What Failed:" field.
-
+- `KeActiveProcessors` - Used by `KeBugCheck2`; records active logical processors to identify which processors to freeze, excluding the processor handling the BugCheck
+- `KiBugCheckDriver` - Used by `KiDisplayBlueScreen`; stores a `UNICODE_STRING` pointer containing the faulting driver name for the "What Failed:" field
+- `KiReverseStallIpiLock` - Used by `KeIpiGenericCall`; prevents concurrent reverse-stall IPI operations.
 ### 3. Inline Hooking
 
 The driver installs trampoline-based inline hooks on the discovered functions:
