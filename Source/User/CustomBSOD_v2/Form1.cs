@@ -2468,8 +2468,8 @@ namespace BsodController
                     if (!string.IsNullOrWhiteSpace(cleaned)) commands.Add(cleaned);
                 }
                 if (commands.Count == 0) return;
-                if (!ConfirmCommand(string.Join("\n---\n", commands.ToArray()))) return;
-                foreach (string decoded in commands) _client.Send(decoded);
+                if (!ConfirmCommand(string.Join("\n", commands.ToArray()))) return;
+                try { foreach (string decoded in commands) _client.Send(decoded); } catch (Exception ex) { LanguageManager.Show(this, BuildDeviceError(ex), "命令发送失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
             };
             card.Controls.Add(sendBtn);
             EventHandler resizeCommandBox = delegate
