@@ -2,10 +2,6 @@
 #include <ntimage.h>
 #include <ntintsafe.h>
 #include <ntstrsafe.h>
-#if NTDDI_VERSION >= 0x06010000
-#include <intrin.h>
-#pragma intrinsic(_disable)
-#endif
 typedef struct _HOOK_INFO {
     PVOID TargetAddress;
     PUCHAR OriginalCode;
