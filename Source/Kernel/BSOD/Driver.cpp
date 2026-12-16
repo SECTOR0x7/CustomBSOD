@@ -1146,10 +1146,7 @@ VOID PauseCPU() {
 VOID UninstallKeGetBugMessageTextHook()
 {
     if (!g_KeGetBugMessageTextHookInfo.Installed) return;
-    KIRQL oldIrql;
-    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
     if (!NT_SUCCESS(WriteMemory(g_KeGetBugMessageTextHookInfo.TargetAddress, g_KeGetBugMessageTextHookInfo.OriginalCode, g_KeGetBugMessageTextHookInfo.PatchSize))) { LogPrintf(77, 0, "UninstallKeGetBugMessageTextHook Failed!\n"); return; }
-    KeLowerIrql(oldIrql);
     ExFreePoolWithTag(g_KeGetBugMessageTextHookInfo.Trampoline, 'pmrT');
     ExFreePoolWithTag(g_KeGetBugMessageTextHookInfo.OriginalCode, 'OgnS');
     if (g_KeGetBugMessageTextHookInfo.Variable) {
@@ -1335,10 +1332,7 @@ NTSTATUS InstallKeGetBugMessageTextHook(PVOID TargetFunction, PWCHAR NewString, 
 VOID UninstallBgpClearScreenHook()
 {
     if (!g_BgpClearScreenHookInfo.Installed) return;
-    KIRQL oldIrql;
-    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
     if (!NT_SUCCESS(WriteMemory(g_BgpClearScreenHookInfo.TargetAddress, g_BgpClearScreenHookInfo.OriginalCode, g_BgpClearScreenHookInfo.PatchSize))) { LogPrintf(77, 0, "UninstallBgpClearScreenHook Failed!\n"); return; }
-    KeLowerIrql(oldIrql);
     ExFreePoolWithTag(g_BgpClearScreenHookInfo.Trampoline, 'pCgB');
     ExFreePoolWithTag(g_BgpClearScreenHookInfo.OriginalCode, 'OgnC');
     RtlZeroMemory(&g_BgpClearScreenHookInfo, sizeof(g_BgpClearScreenHookInfo));
@@ -1404,10 +1398,7 @@ NTSTATUS InstallBgpClearScreenHook(PVOID BgpClearScreenAddr, ULONG64 color)
 VOID UninstallBgpTxtDisplayCharacterHook()
 {
     if (!g_BgpTxtDisplayCharacterHookInfo.Installed) return;
-    KIRQL oldIrql;
-    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
     if (!NT_SUCCESS(WriteMemory(g_BgpTxtDisplayCharacterHookInfo.TargetAddress, g_BgpTxtDisplayCharacterHookInfo.OriginalCode, g_BgpTxtDisplayCharacterHookInfo.PatchSize))) { LogPrintf(77, 0, "UninstallBgpTxtDisplayCharacterHook Failed!\n"); return; }
-    KeLowerIrql(oldIrql);
     ExFreePoolWithTag(g_BgpTxtDisplayCharacterHookInfo.Trampoline, 'cDgB');
     ExFreePoolWithTag(g_BgpTxtDisplayCharacterHookInfo.OriginalCode, 'OgnT');
     RtlZeroMemory(&g_BgpTxtDisplayCharacterHookInfo, sizeof(g_BgpTxtDisplayCharacterHookInfo));
@@ -3020,10 +3011,7 @@ VOID Thread(PVOID) {
 }
 VOID UninstallWin7StopCodeHook() {
     if (!g_Win7StopCodeHooked) return;
-    KIRQL oldIrql;
-    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
     WriteMemory(g_Win7StopCodeHookTarget, g_Win7StopCodeOrigCode, g_Win7StopCodeOrigSize);
-    KeLowerIrql(oldIrql);
     ExFreePoolWithTag(g_Win7StopCodeOrigCode, 'Ogn7');
     g_Win7StopCodeHookTarget = NULL;
     g_Win7StopCodeOrigCode = NULL;
@@ -4064,6 +4052,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                                 if (wstr) {
                                     ULONG wlen = UTF8ToUTF16(ansi, srcLen, wstr, srcLen + 1);
                                     if (wlen != (ULONG)-1) DisplayString(wstr, node->StringOp.TextSize, node->StringOp.TbackColor, node->StringOp.TforeColor, node->StringOp.BgColor, node->StringOp.X, node->StringOp.Y, node->StringOp.ClearScreen);
+                                    UninstallBgpTxtDisplayCharacterHook();
                                     ExFreePoolWithTag(wstr, 'DSpW');
                                 }
                                 ExFreePoolWithTag(ansi, 'DSpA');
@@ -4444,7 +4433,7 @@ NTSTATUS CheckBuffer(PCHAR Buffer, PDRIVER_OBJECT DriverObject) {
                 if (zeroRunLength == 16) break;
             }
         }
-        if (zeroScanIndex + 16 <= (ULONG)(lineEnd - cursor) && !((*cursor == '*' && winver <= WIN_11) || (*cursor == '#' && winver <= WIN_10) || (*cursor == '&'))) {
+        if (zeroScanIndex + 16 <= (ULONG)(lineEnd - cursor) && !((*cursor == '*' && winver <= WIN_11) || (*cursor == '#' && winver <= WIN_8) || (*cursor == '$' && winver <= WIN_10) || (*cursor == '&'))) {
             for (lineIndex = 0; lineIndex < (ULONG)(lineEnd - cursor) && (cursor[lineIndex] == ' ' || cursor[lineIndex] == '\t'); lineIndex++);
             for (nameIndex = 0; lineIndex < (ULONG)(lineEnd - cursor) && cursor[lineIndex] != ':' && nameIndex < 31; nameIndex++) {
                 functionName[nameIndex] = cursor[lineIndex++];
@@ -4486,7 +4475,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
     WindowsUBR = GetWindowsUBR();
     winver = DetectWindowsVersion();
     LogPrintf(77, 0, "\nWindows Version: %d\n\nUBR: %d\n\n", winver, WindowsUBR);
-    status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\n*BcpDisplayErrorInformationModernized: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\n&VidDisplayString: 0x%p\nBgpGxDrawRectangle: 0x%p\nKiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\nKiIpiSendPacket: 0x%p\nKiIpiGenericCallTarget: 0x%p\nKiIpiSendRequest: 0x%p\n\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBcpDisplayErrorInformationModernized(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered(), FindVidDisplayString(), FindBgpGxDrawRectangle(), FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindKiIpiSendPacket(), FindKiIpiGenericCallTarget(), FindKiIpiSendRequest());
+    status = RtlStringCchPrintfA(buf1, RTL_NUMBER_OF(buf1), "Functions:\n\nKeBugCheck2: 0x%p\nKeGetBugMessageText: 0x%p\nKiDisplayBlueScreen: 0x%p\nBgpFwDisplayBugCheckScreen: 0x%p\n*BcpDisplayErrorInformationModernized: 0x%p\nBgpClearScreen: 0x%p\nBgpTxtDisplayCharacter: 0x%p\nBgpFwAcquireLock: 0x%p\nBcpDisplayCriticalString: 0x%p\n*BcpDisplayCriticalStringCentered: 0x%p\n&VidDisplayString: 0x%p\nBgpGxDrawRectangle: 0x%p\nKiSendFreeze: 0x%p\nKiSetDebuggerOwner: 0x%p\nKiIpiSendPacket: 0x%p\nKiIpiGenericCallTarget: 0x%p\n$KiIpiSendRequest: 0x%p\n\n", FindKeBugCheck2(), FindKeGetBugMessageText(), FindKiDisplayBlueScreen(), FindBgpFwDisplayBugCheckScreen(), FindBcpDisplayErrorInformationModernized(), FindBgpClearScreen(), FindBgpTxtDisplayCharacter(), FindBgpFwAcquireLock(), FindBcpDisplayCriticalString(), FindBcpDisplayCriticalStringCentered(), FindVidDisplayString(), FindBgpGxDrawRectangle(), FindKiSendFreeze(), FindKiSetDebuggerOwner(), FindKiIpiSendPacket(), FindKiIpiGenericCallTarget(), FindKiIpiSendRequest());
     if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_1 Failed\n"); return status; }
     status = RtlStringCchPrintfA(buf2, RTL_NUMBER_OF(buf2), "Variables:\n\n*FeatureEnabledBsodRejuvenation: 0x%p\nBcpCursor: 0x%p\n&curr_x: 0x%p\n&curr_y: 0x%p\n#BgInternal_0xF8: 0x%p\nKeActiveProcessors: 0x%p\nKiBugCheckDriver: 0x%p\nKiReverseStallIpiLock: 0x%p\n\n", FindFeatureEnabledBsodRejuvenation(), FindBcpCursor(), Findcurr_xy(TRUE), Findcurr_xy(FALSE), FindBgInternal_0xF8(), FindKeActiveProcessors(), FindKiBugCheckDriver(), FindKiReverseStallIpiLock());
     if (!NT_SUCCESS(status)) { LogPrintf(77, 0, "RtlStringCchPrintfA_2 Failed\n"); return status; }
