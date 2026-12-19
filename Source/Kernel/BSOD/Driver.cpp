@@ -1094,7 +1094,7 @@ ULONG_PTR Disable(ULONG_PTR IRQL) {
     WriteMemory(KeBugCheckEx, hlt, 5);
     return 0;
 }
-VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg, BOOLEAN Wait = FALSE) {
+VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg) {
     *Counter = __KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     if (winver == WIN_8 || winver == WIN_11) { *Counter -= 1; if (*Counter <= 0) return; }
     KeRaiseIrql(12, &tmp);
@@ -1124,7 +1124,6 @@ VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerA
     }
     KeReleaseSpinLockFromDpcLevel((PKSPIN_LOCK)FindKiReverseStallIpiLock());
     KeLowerIrql(tmp);
-    if (Wait) while (InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0);
 }
 VOID PauseCPU() {
     if (Paused) return;
@@ -1138,9 +1137,9 @@ VOID PauseCPU() {
         volatile LONG* Counter = (volatile LONG*)ExAllocatePool(NonPagedPool, sizeof(LONG));
         if (Counter == NULL) return;
         *Counter = 0;
-        KeIpiGenericCallAsync(Counter, Disable, (PVOID)HIGH_LEVEL, TRUE);
+        KeIpiGenericCallAsync(Counter, Disable, (PVOID)HIGH_LEVEL);
+		KeStallExecutionProcessor(10000);
         KeRaiseIrql(HIGH_LEVEL, &tmp);
-		KeStallExecutionProcessor(100);
         ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
         KeStallExecutionProcessor(1000000);
         KeIpiGenericCallAsync(Counter, Freeze, NULL);
