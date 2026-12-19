@@ -2987,25 +2987,25 @@ VOID DisplayString7(ULONG BgLeft, ULONG BgTop, ULONG BgRight, ULONG BgBottom, UL
     }
 }
 VOID Thread(PVOID) {
+    VOID(*KiDisplayBlueScreen)(ULONG) = (VOID(*)(ULONG))FindKiDisplayBlueScreen();
+    PauseCPU();
     UCHAR c3 = 0xC3;
     WriteMemory(KeBugCheckEx, &c3, 1);
-    VOID(*KiDisplayBlueScreen)() = (VOID(*)())FindKiDisplayBlueScreen();
-    PauseCPU();
     while (1) {
         for (int i = 0; i < 255; i += 17) {
             *(ULONG64*)g_color = (0xFF << 24) | (i << 8) | 0xFF - i;
             *g_tbcolor = (0xFF << 24) | (i << 8) | 0xFF - i;
-            KiDisplayBlueScreen();
+            KiDisplayBlueScreen(0);
         }
         for (int i = 0; i < 255; i += 17) {
             *(ULONG64*)g_color = (0xFF << 24) | i << 16 | ((0xFF - i) << 8);
             *g_tbcolor = (0xFF << 24) | i << 16 | ((0xFF - i) << 8);
-            KiDisplayBlueScreen();
+            KiDisplayBlueScreen(0);
         }
         for (int i = 0; i < 255; i += 17) {
             *(ULONG64*)g_color = (0xFF << 24) | ((0xFF - i) << 16) | i;
             *g_tbcolor = (0xFF << 24) | ((0xFF - i) << 16) | i;
-            KiDisplayBlueScreen();
+            KiDisplayBlueScreen(0);
         }
     }
 }
