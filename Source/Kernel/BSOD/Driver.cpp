@@ -1138,7 +1138,7 @@ VOID PauseCPU() {
         if (Counter == NULL) return;
         *Counter = 0;
         KeIpiGenericCallAsync(Counter, Disable, (PVOID)HIGH_LEVEL);
-		KeStallExecutionProcessor(10000);
+		KeStallExecutionProcessor(100000);
         KeRaiseIrql(HIGH_LEVEL, &tmp);
         ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
         KeStallExecutionProcessor(1000000);
