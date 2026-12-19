@@ -1094,7 +1094,7 @@ ULONG_PTR Disable(ULONG_PTR IRQL) {
     WriteMemory(KeBugCheckEx, hlt, 5);
     return 0;
 }
-VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg) {
+VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg, BOOLEAN Wait = FALSE) {
     *Counter = __KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     if (winver == WIN_8 || winver == WIN_11) { *Counter -= 1; if (*Counter <= 0) return; }
     KeRaiseIrql(12, &tmp);
@@ -1124,6 +1124,7 @@ VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerA
     }
     KeReleaseSpinLockFromDpcLevel((PKSPIN_LOCK)FindKiReverseStallIpiLock());
     KeLowerIrql(tmp);
+    if (Wait) while (InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0);
 }
 VOID PauseCPU() {
     if (Paused) return;
@@ -1134,14 +1135,13 @@ VOID PauseCPU() {
         PVOID KeActiveProcessors = FindKeActiveProcessors();
         KeCopyAffinityEx(affinity, (USHORT*)KeActiveProcessors);
         KeRemoveProcessorAffinityEx(affinity, __KeGetCurrentProcessorNumberEx(NULL));
-        volatile LONG* Counter = (volatile LONG*)ExAllocatePool(NonPagedPool, sizeof(LONG));
-        if (Counter == NULL) return;
-        *Counter = 0;
-        KeIpiGenericCallAsync(Counter, Disable, (PVOID)HIGH_LEVEL);
-		KeStallExecutionProcessor(100000);
+        KeIpiGenericCall(Disable, HIGH_LEVEL);
         KeRaiseIrql(HIGH_LEVEL, &tmp);
         ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
         KeStallExecutionProcessor(1000000);
+        volatile LONG* Counter = (volatile LONG*)ExAllocatePool(NonPagedPool, sizeof(LONG));
+        if (Counter == NULL) return;
+        *Counter = 0;
         KeIpiGenericCallAsync(Counter, Freeze, NULL);
         InbvAcquireDisplayOwnership();
         Paused = TRUE;
@@ -2971,7 +2971,7 @@ VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULON
     g_LogBufSize = 0;
 }
 VOID DisplayString7(ULONG BgLeft, ULONG BgTop, ULONG BgRight, ULONG BgBottom, ULONG BgColor, ULONG TextColor, ULONG SRLeft, ULONG SRTop, ULONG SRRight, ULONG SRBottom, USHORT X, USHORT Y, PCSTR String, BOOLEAN ClearScreen, ULONG BgColorEx = NULL, ULONG TextColorEx = NULL) {
-    KeIpiGenericCall(Disable, 0);
+    KeIpiGenericCall(Disable, HIGH_LEVEL);
     KeRaiseIrql(HIGH_LEVEL, &tmp);
     InbvAcquireDisplayOwnership();
     if (!FirstDisplay) { InbvResetDisplay(); FirstDisplay = TRUE; }
@@ -3674,7 +3674,8 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                         VGABlink = node->StringOp.Blink;
                         VGA80x25 = node->StringOp.Vga80x25;
                         VGARainbow = node->StringOp.Rainbow;
-                        KeIpiGenericCall(Disable, 0);
+                        KeIpiGenericCall(Disable, HIGH_LEVEL);
+						KeRaiseIrql(HIGH_LEVEL, &tmp);
                         InbvAcquireDisplayOwnership();
                         KeIpiGenericCall(Display, 0);
                         ExFreePoolWithTag(VGAString, 'DSpA');
@@ -3696,7 +3697,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                 ExFreePoolWithTag(node, 'OpNd');
             }
             if (!Paused) {
-                KeIpiGenericCall(Disable, 0);
+                KeIpiGenericCall(Disable, HIGH_LEVEL);
                 KeIpiGenericCall(Freeze, 0);
             }
         }
@@ -3835,7 +3836,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                         ExFreePoolWithTag(node, 'OpNd');
                     }
                     if (!Paused) {
-                        KeIpiGenericCall(Disable, 0);
+                        KeIpiGenericCall(Disable, HIGH_LEVEL);
                         KeIpiGenericCall(Freeze, 0);
                     }
                 }
