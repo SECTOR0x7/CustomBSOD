@@ -1072,8 +1072,9 @@ PVOID FindKiReverseStallIpiLock() {
     ULONG_PTR targetAddress = rip + instructionLength + disp32;
     return (PVOID)targetAddress;
 }
-ULONG_PTR Freeze(ULONG_PTR CpuNumber) {
+ULONG_PTR Freeze(ULONG_PTR) {
     if (Paused || Froze) return 0;
+    KeRaiseIrql(HIGH_LEVEL, &tmp);
     UCHAR freeze[] = { 0xFA, 0xEB, 0xFD };
     PVOID execMem = ExAllocatePool(NonPagedPool, 3);
     RtlCopyMemory(execMem, freeze, 3);
@@ -1093,7 +1094,7 @@ ULONG_PTR Disable(ULONG_PTR IRQL) {
     WriteMemory(KeBugCheckEx, hlt, 5);
     return 0;
 }
-VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg) {
+VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerArg, BOOLEAN Wait = FALSE) {
     *Counter = __KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     if (winver == WIN_8 || winver == WIN_11) { *Counter -= 1; if (*Counter <= 0) return; }
     KeRaiseIrql(12, &tmp);
@@ -1123,6 +1124,7 @@ VOID KeIpiGenericCallAsync(volatile LONG* Counter, PVOID WorkerFn, PVOID WorkerA
     }
     KeReleaseSpinLockFromDpcLevel((PKSPIN_LOCK)FindKiReverseStallIpiLock());
     KeLowerIrql(tmp);
+    if (Wait) while (InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0);
 }
 VOID PauseCPU() {
     if (Paused) return;
@@ -1133,13 +1135,14 @@ VOID PauseCPU() {
         PVOID KeActiveProcessors = FindKeActiveProcessors();
         KeCopyAffinityEx(affinity, (USHORT*)KeActiveProcessors);
         KeRemoveProcessorAffinityEx(affinity, __KeGetCurrentProcessorNumberEx(NULL));
-        KeIpiGenericCall(Disable, HIGH_LEVEL);
-        KeRaiseIrql(HIGH_LEVEL, &tmp);
-        ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
-        KeStallExecutionProcessor(1000000);
         volatile LONG* Counter = (volatile LONG*)ExAllocatePool(NonPagedPool, sizeof(LONG));
         if (Counter == NULL) return;
         *Counter = 0;
+        KeIpiGenericCallAsync(Counter, Disable, (PVOID)HIGH_LEVEL, TRUE);
+        KeRaiseIrql(HIGH_LEVEL, &tmp);
+		KeStallExecutionProcessor(100);
+        ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
+        KeStallExecutionProcessor(1000000);
         KeIpiGenericCallAsync(Counter, Freeze, NULL);
         InbvAcquireDisplayOwnership();
         Paused = TRUE;
@@ -3695,7 +3698,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
             if (!Paused) {
                 KeIpiGenericCall(Disable, 0);
-                KeIpiGenericCall(Freeze, ULONG64_MAX);
+                KeIpiGenericCall(Freeze, 0);
             }
         }
         else if (p[0] == 'D' && p[1] == 'S' && p[2] == ' ') { //DisplayString & DisplayImage
@@ -3834,7 +3837,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
                     }
                     if (!Paused) {
                         KeIpiGenericCall(Disable, 0);
-                        KeIpiGenericCall(Freeze, HIGH_LEVEL);
+                        KeIpiGenericCall(Freeze, 0);
                     }
                 }
                 else {
