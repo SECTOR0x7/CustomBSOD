@@ -56,6 +56,7 @@ Once any abnormalities are detected, it will trigger a **blue screen**, even if 
 
 | OS Version | Build Range | Status |
 |-----------|-------------|--------|
+| Windows Vista | 6.0 | Supported |
 | Windows 7 | 6.1 | Supported |
 | Windows 8 / 8.1 | 6.2 – 6.3 | Supported |
 | Windows 10 | 19044+ | Supported |
