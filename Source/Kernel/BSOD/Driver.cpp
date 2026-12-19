@@ -97,6 +97,7 @@ BOOLEAN VGARainbow = FALSE;
 BOOLEAN Disabled = FALSE;
 BOOLEAN Froze = FALSE;
 BOOLEAN Paused = FALSE;
+BOOLEAN FirstDisplay = FALSE;
 KIRQL tmp;
 GP_RECT_DESC OriginalSrc = { 0, 0, 0, 0, 0, 0, NULL };
 static BOOLEAN g_RCListInit = FALSE;
@@ -1133,6 +1134,7 @@ VOID PauseCPU() {
         KeCopyAffinityEx(affinity, (USHORT*)KeActiveProcessors);
         KeRemoveProcessorAffinityEx(affinity, __KeGetCurrentProcessorNumberEx(NULL));
         KeIpiGenericCall(Disable, HIGH_LEVEL);
+        KeRaiseIrql(HIGH_LEVEL, &tmp);
         ((VOID(*)(UCHAR*, CHAR))FindKiSendFreeze())(affinity, 0);
         KeStallExecutionProcessor(1000000);
         volatile LONG* Counter = (volatile LONG*)ExAllocatePool(NonPagedPool, sizeof(LONG));
@@ -2968,7 +2970,9 @@ VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULON
 }
 VOID DisplayString7(ULONG BgLeft, ULONG BgTop, ULONG BgRight, ULONG BgBottom, ULONG BgColor, ULONG TextColor, ULONG SRLeft, ULONG SRTop, ULONG SRRight, ULONG SRBottom, USHORT X, USHORT Y, PCSTR String, BOOLEAN ClearScreen, ULONG BgColorEx = NULL, ULONG TextColorEx = NULL) {
     KeIpiGenericCall(Disable, HIGH_LEVEL);
+    KeRaiseIrql(HIGH_LEVEL, &tmp);
     InbvAcquireDisplayOwnership();
+    if (!FirstDisplay) { InbvResetDisplay(); FirstDisplay = TRUE; }
     if (ClearScreen) {
         InbvResetDisplay();
         InbvSolidColorFill(BgLeft, BgTop, BgRight, BgBottom, BgColorEx ? 4 : BgColor);
@@ -3508,7 +3512,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             }
             if (NT_SUCCESS(textStatus)) {
                 if (!argc) textStatus = STATUS_INVALID_PARAMETER;
-                else if (winver == WIN_7) {
+                else if (winver == WIN_VISTA || winver == WIN_7) {
                     PCHAR* ansiArgs = NULL;
                     ULONG ansiCount = 0;
                     ULONG wi;
@@ -3700,7 +3704,7 @@ NTSTATUS _Write(PDEVICE_OBJECT DeviceObject, PVOID buffer, ULONG bufLen) {
             while (*cmd == ' ' || *cmd == '\t') cmd++;
             if (*cmd == 'L') { loop = TRUE; cmd++; }
             if (*cmd == '{') cmd++;
-            if (winver == WIN_7) {
+            if (winver == WIN_VISTA || winver == WIN_7) {
                 struct _DS7_NODE {
                     LIST_ENTRY ListEntry;
                     UCHAR Type;
