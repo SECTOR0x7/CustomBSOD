@@ -2972,7 +2972,7 @@ VOID DisplayImage(ULONG* Image, ULONG64 bgColor, ULONG X, ULONG Y, ULONG W, ULON
     g_LogBufSize = 0;
 }
 VOID DisplayString7(ULONG BgLeft, ULONG BgTop, ULONG BgRight, ULONG BgBottom, ULONG BgColor, ULONG TextColor, ULONG SRLeft, ULONG SRTop, ULONG SRRight, ULONG SRBottom, USHORT X, USHORT Y, PCSTR String, BOOLEAN ClearScreen, ULONG BgColorEx = NULL, ULONG TextColorEx = NULL) {
-    KeIpiGenericCall(Disable, HIGH_LEVEL);
+    KeIpiGenericCall(Disable, 0);
     KeRaiseIrql(HIGH_LEVEL, &tmp);
     InbvAcquireDisplayOwnership();
     if (!FirstDisplay) { InbvResetDisplay(); FirstDisplay = TRUE; }
