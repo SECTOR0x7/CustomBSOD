@@ -774,8 +774,6 @@ namespace BsodController
             { "0% 完成", "0% complete" },
             { "% 完成", "% complete" },
             { "（完成 0%）", " (0% complete)" },
-
-
             { "你的电脑遇到问题，需要重新启动", "Your PC ran into a problem and needs to restart." },
             { "你的电脑遇到问题，需要重新启动。", "Your PC ran into a problem and needs to restart." },
             { "你的电脑遇到问题，需要重启。", "Your PC ran into a problem and needs to restart." },
@@ -3254,7 +3252,7 @@ namespace BsodController
             FormBorderStyle = FormBorderStyle.FixedSingle;
             ClientSize = new Size(640, 480);
             BackColor = Color.Black;
-            MaximizeBox = false;
+            WindowState = FormWindowState.Maximized;
             MinimizeBox = false;
             KeyPreview = true;
             KeyDown += delegate (object sender, KeyEventArgs e)
@@ -3367,7 +3365,7 @@ namespace BsodController
                 else
                 {
                     DrawClassicLine(graphics, font, brush, "Technical information:", 320);
-                    DrawClassicLine(graphics, font, brush, "*** STOP: 0x00000000 (0x0000000000000000,0x0000000000000000,", 352);
+                    DrawClassicLine(graphics, font, brush, "*** STOP: 0x00000001 (0x0000000000000000,0x0000000000000000,", 352);
                     DrawClassicLine(graphics, font, brush, "0x0000000000000000,0x0000000000000000)", 368);
                     if (!string.IsNullOrEmpty(_snapshot.FailedOperation)) DrawClassicLine(graphics, font, brush, _snapshot.FailedOperation, 400);
                     DrawClassicLine(graphics, font, brush, "Collecting data for crash dump ...", 432);
@@ -3380,7 +3378,7 @@ namespace BsodController
         private void DrawWindows7FailedOperation(Graphics graphics, Color foreground)
         {
             const int columns = 80;
-            const string stopLine = "*** STOP: 0x00000000 (0x0000000000000000,0x0000000000000000,0x0000000000000000,0x0000000000000000)";
+            const string stopLine = "*** STOP: 0x00000001 (0x0000000000000000,0x0000000000000000,0x0000000000000000,0x0000000000000000)";
             GraphicsState state = graphics.Save();
             graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
             graphics.ScaleTransform(ClientSize.Width / 800F, ClientSize.Height / 600F);
@@ -3531,7 +3529,7 @@ namespace BsodController
                 DrawTextBlock(graphics, "你的电脑遇到问题，需要重新启动", body, foreground, glyphBackground, textX, 533F * sy);
                 DrawTextBlock(graphics, "我们只收集某些错误信息，然后为你重新启动" + (rainbow ? "" : "（完成 0%）"), body, foreground, glyphBackground, textX, 600F * sy);
                 if (rainbow) return;
-                string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "0x00000000" : _snapshot.StopCode;
+                string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "APC_INDEX_MISMATCH" : _snapshot.StopCode;
                 DrawTextBlock(graphics, "如果你想了解更多信息，则可以稍后在线搜索此错误: " + stopCode, small, foreground, glyphBackground, textX, 755F * sy);
                 if (!string.IsNullOrEmpty(_snapshot.FailedOperation)) DrawTextBlock(graphics, "失败的操作: " + _snapshot.FailedOperation, small, foreground, glyphBackground, textX, 795F * sy);
             }
@@ -3544,7 +3542,7 @@ namespace BsodController
             string firstBodyText = ValueAtOrRepeatLast(values, 1, "你的电脑遇到问题，需要重新启动。");
             string secondBodyText = ValueAtOrRepeatLast(values, 2, "我们只收集某些错误信息，然后为你重新启动。");
             string progressText = ValueAtOrRepeatLast(values, 5, "(完成 ") + ValueAtOrRepeatLast(values, 6, "0") + ValueAtOrRepeatLast(values, 7, "% )");
-            string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "0x00000000" : _snapshot.StopCode;
+            string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "APC_INDEX_MISMATCH" : _snapshot.StopCode;
             string smallText = ValueAtOrRepeatLast(values, 3, "如果你想了解更多信息，则可以稍后在线搜索此错误:") + ValueAtOrRepeatLast(values, 4, stopCode);
             float sx = ClientSize.Width / 2048F;
             float sy = ClientSize.Height / 1249F;
@@ -3582,7 +3580,7 @@ namespace BsodController
                 float infoX = qrX + qrSize + 30F * sx;
                 DrawTextBlock(graphics, "有关此问题的详细信息和可能的解决方法，请访问 https://www.windows.com/stopcode", small, foreground, glyphBackground, infoX, 820F * sy);
                 DrawTextBlock(graphics, "如果致电支持人员，请向他们提供以下信息:", small, foreground, glyphBackground, infoX, 910F * sy);
-                DrawTextBlock(graphics, "终止代码: " + (string.IsNullOrEmpty(_snapshot.StopCode) ? "0x00000000" : _snapshot.StopCode), small, foreground, glyphBackground, infoX, 955F * sy);
+                DrawTextBlock(graphics, "终止代码: " + (string.IsNullOrEmpty(_snapshot.StopCode) ? "APC_INDEX_MISMATCH" : _snapshot.StopCode), small, foreground, glyphBackground, infoX, 955F * sy);
                 if (!string.IsNullOrEmpty(_snapshot.FailedOperation)) DrawTextBlock(graphics, "失败的操作: " + _snapshot.FailedOperation, small, foreground, glyphBackground, infoX, 1000F * sy);
             }
         }
@@ -3598,7 +3596,7 @@ namespace BsodController
             string faceText = ValueAtOrRepeatLast(values, 0, ":(");
             string firstBodyText = ValueAtOrRepeatLast(values, 1, "你的设备遇到问题，需要重启。");
             string secondBodyText = ValueAtOrRepeatLast(values, 2, "我们只收集某些错误信息，然后为你重新启动。");
-            string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "0x00000000" : _snapshot.StopCode;
+            string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "APC_INDEX_MISMATCH" : _snapshot.StopCode;
             float sx = ClientSize.Width / 2048F;
             float sy = ClientSize.Height / 1536F;
             float x = 260F * sx;
@@ -3651,7 +3649,7 @@ namespace BsodController
                 DrawCenteredTextBlock(graphics, "你的设备遇到问题，需要重启。", body, foreground, glyphBackground, ClientSize.Width / 2F, 635F * sy);
                 using (Brush band = new SolidBrush(glyphBackground)) graphics.FillRectangle(band, 22F * sx, 733F * sy, 1446F * sx, Math.Max(40F * sy, 1F));
                 DrawCenteredTextBlock(graphics, "0% 完成", progress, foreground, glyphBackground, ClientSize.Width / 2F, 755F * sy);
-                string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "0x00000000" : _snapshot.StopCode;
+                string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "APC_INDEX_MISMATCH" : _snapshot.StopCode;
                 DrawCenteredTextBlock(graphics, "终止代码: " + stopCode + " (0x1)", small, foreground, glyphBackground, ClientSize.Width / 2F, (string.IsNullOrEmpty(_snapshot.FailedOperation) ? 1460F : 1415F) * sy);
                 if (!string.IsNullOrEmpty(_snapshot.FailedOperation)) DrawCenteredTextBlock(graphics, "失败的操作: " + _snapshot.FailedOperation, small, foreground, glyphBackground, ClientSize.Width / 2F, 1460F * sy);
             }
@@ -3661,7 +3659,7 @@ namespace BsodController
         {
             List<string> values = PadPreviewValues(_snapshot.ReplacementTexts, 4);
             string mainText = ValueAtOrRepeatLast(values, 0, "你的设备遇到问题，需要重启。");
-            string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "0x00000000" : _snapshot.StopCode;
+            string stopCode = string.IsNullOrEmpty(_snapshot.StopCode) ? "APC_INDEX_MISMATCH" : _snapshot.StopCode;
             string bottomText = ValueAtOrRepeatLast(values, 1, "终止代码: " + stopCode + " (0x1)");
             bool failed = !string.IsNullOrEmpty(_snapshot.FailedOperation);
             string progressText = failed ? ValueAtOrRepeatLast(values, 3, "0% 完成") : ValueAtOrRepeatLast(values, 2, "0% 完成");
