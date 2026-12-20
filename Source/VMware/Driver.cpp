@@ -120,6 +120,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         RtlZeroMemory(b, sizeof(b));
         b[0] = 0xC3;
         WriteMemory(addr2, b, sizeof(b));
+        DbgPrintEx(77, 0, "Done\n");
+        return STATUS_UNSUCCESSFUL;
     }
     else DbgPrint("vm3dmp not found\n");
     return STATUS_SUCCESS;
