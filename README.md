@@ -62,6 +62,12 @@ Once any abnormalities are detected, it will trigger a **blue screen**, even if 
 | Windows 10 | 19044+ | Supported |
 | Windows 11 | 26100+ | Supported |
 
+## System Requirements
+
+- **64-bit Operating System** — A 64-bit version of Windows is required.
+- **.NET Framework 4.0 or later** — Required to run the user-mode application.
+- **Test Signing Mode** — Windows must have `testsigning` enabled to load the driver.
+
 ## How It Works
 
 ### 1. Function Discovery (Kernel)
